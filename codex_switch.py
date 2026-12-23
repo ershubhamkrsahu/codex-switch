@@ -344,7 +344,11 @@ def switch_account(name: str, codex_home: Path | None = None) -> AccountInfo:
             profile_dir / "auth.json", data, lock_path=profile_dir / "auth.json.lock"
         )
 
-    restart_codex_daemon_if_running(home)
+    # Avoid restarting daemon synchronously when invoked from inside an active Codex TUI (!cs),
+    # because the connected TUI/MCP sessions can stall `daemon restart`. The `codex` wrapper
+    # detects the newer auth.json mtime and restarts the daemon cleanly on next launch.
+    if not os.environ.get("CODEX_THREAD_ID"):
+        restart_codex_daemon_if_running(home)
     return parse_auth_info(name, src, data)
 
 
@@ -536,8 +540,13 @@ def interactive_pick(codex_home: Path | None = None) -> AccountInfo | None:
 
     if shutil.which("fzf") and sys.stdin.isatty() and sys.stdout.isatty():
         chosen = pick_with_fzf(accounts, active, active_name)
-    else:
+    elif sys.stdin.isatty() and sys.stdout.isatty():
         chosen = pick_with_prompt(accounts, active, active_name)
+    else:
+        cmd_list(codex_home)
+        prefix = "!cs" if os.environ.get("CODEX_THREAD_ID") else "cs"
+        print(f"\nNon-interactive shell. Switch with: {prefix} <name>  (or: {prefix} next)")
+        return None
 
     if not chosen:
         return None
@@ -834,6 +843,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_use.add_argument("--resume", action="store_true", help="Launch `codex resume --last` after switching")
     p_use.add_argument("--no-check", action="store_true", help="Skip live token check after switching")
 
+    p_next = sub.add_parser("next", aliases=["cycle"], help="Cycle to the next saved account")
+    p_next.add_argument("-r", "--run", action="store_true", help="Launch codex after switching")
+    p_next.add_argument("--resume", action="store_true", help="Launch `codex resume --last` after switching")
+    p_next.add_argument("--no-check", action="store_true", help="Skip live token check after switching")
+
     sub.add_parser("list", aliases=["ls"], help="List saved accounts")
     sub.add_parser("current", aliases=["whoami"], help="Show active account info")
 
@@ -891,13 +905,59 @@ def run_as_codex_wrapper(argv: list[str]) -> int:
     return run_codex_cli(argv)
 
 
+def next_account_name(codex_home: Path | None = None) -> str:
+    """Return the next saved account name after the currently active one."""
+    accounts = list_saved_accounts(codex_home)
+    if not accounts:
+        raise FileNotFoundError("No saved accounts. Run `codex-switch add <name>` first.")
+    if len(accounts) == 1:
+        return accounts[0].name
+    active = get_active_info(codex_home)
+    active_name = find_active_saved_name(accounts, active)
+    names = [a.name for a in accounts]
+    if active_name not in names:
+        return names[0]
+    idx = (names.index(active_name) + 1) % len(names)
+    return names[idx]
+
+
+def print_inside_codex_notice() -> None:
+    """Remind user how to reload the new account when switching from inside Codex (!cs)."""
+    thread_id = os.environ.get("CODEX_THREAD_ID")
+    if thread_id:
+        print(f"Exit Codex and run `codex resume {thread_id}` (or `codex`) to use the new account.")
+
+
+KNOWN_SUBCOMMANDS = {
+    "pick", "p",
+    "save", "s",
+    "add", "a",
+    "reauth", "refresh",
+    "check", "doctor",
+    "use", "switch", "u",
+    "next", "cycle",
+    "list", "ls",
+    "current", "whoami",
+    "remove", "rm",
+    "exec", "x",
+}
+
+
+def normalize_argv(raw_argv: list[str]) -> list[str]:
+    """Allow `cs <name>` shorthand for `cs use <name>`."""
+    if raw_argv and not raw_argv[0].startswith("-") and raw_argv[0] not in KNOWN_SUBCOMMANDS:
+        return ["use", *raw_argv]
+    return raw_argv
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint."""
     if argv is None and Path(sys.argv[0]).name == "codex":
         return run_as_codex_wrapper(sys.argv[1:])
 
+    raw_argv = sys.argv[1:] if argv is None else argv
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(normalize_argv(raw_argv))
 
     try:
         cmd = args.command or "pick"
@@ -931,12 +991,14 @@ def main(argv: list[str] | None = None) -> int:
         if cmd in ("check", "doctor"):
             return cmd_check()
 
-        if cmd in ("use", "switch", "u"):
-            info = switch_account(args.name)
+        if cmd in ("use", "switch", "u", "next", "cycle"):
+            target_name = next_account_name() if cmd in ("next", "cycle") else args.name
+            info = switch_account(target_name)
             info, status = ensure_account_ready_after_switch(info, verify=not args.no_check)
             print(f"Active: '{info.name}' ({info.email}, {info.plan}) [{status.upper()}].")
             if status in ("revoked", "expired"):
                 return 1
+            print_inside_codex_notice()
             if args.resume:
                 return run_codex_cli(["resume", "--last"])
             if args.run:

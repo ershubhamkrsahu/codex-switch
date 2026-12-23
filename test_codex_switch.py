@@ -230,6 +230,30 @@ class TestCodexSwitch(unittest.TestCase):
             self.assertTrue(cs.restart_codex_daemon_if_running(codex_home=self.home))
             mock_run.assert_called_once()
 
+    def test_normalize_argv_and_next_account(self) -> None:
+        self.assertEqual(cs.normalize_argv(["work"]), ["use", "work"])
+        self.assertEqual(cs.normalize_argv(["work", "-r"]), ["use", "work", "-r"])
+        self.assertEqual(cs.normalize_argv(["list"]), ["list"])
+        self.assertEqual(cs.normalize_argv(["next"]), ["next"])
+        self.assertEqual(cs.normalize_argv([]), [])
+
+        auth1 = make_auth("a@example.com", "free", "acc-a", "owner-a")
+        auth2 = make_auth("b@example.com", "free", "acc-b", "owner-b")
+        cs.atomic_write_secret(self.home / "auth.json", auth1)
+        cs.save_account("alpha", codex_home=self.home)
+        cs.atomic_write_secret(self.home / "auth.json", auth2)
+        cs.save_account("beta", codex_home=self.home)
+
+        # Currently active is beta -> next wraps around to alpha
+        self.assertEqual(cs.next_account_name(codex_home=self.home), "alpha")
+
+    def test_non_tty_interactive_pick_does_not_hang_on_stdin(self) -> None:
+        auth1 = make_auth("a@example.com", "free", "acc-a", "owner-a")
+        cs.atomic_write_secret(self.home / "auth.json", auth1)
+        cs.save_account("alpha", codex_home=self.home)
+        with patch("sys.stdin.isatty", return_value=False), patch("sys.stdout.isatty", return_value=False):
+            self.assertIsNone(cs.interactive_pick(codex_home=self.home))
+
 
 if __name__ == "__main__":
     unittest.main()

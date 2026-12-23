@@ -27,20 +27,30 @@ Open a new terminal once after installing.
 3. To switch accounts anytime:
    ```bash
    cs          # pick account (verifies keys immediately)
+   cs <name>   # switch directly by name
+   cs next     # toggle/cycle to next saved account
    cs -r       # pick account and launch codex
    cs --resume # pick account and resume last session
    ```
+4. Inside an open Codex TUI (`!` shell mode):
+   ```text
+   !cs         # list accounts + show active
+   !cs <name>  # switch directly
+   !cs next    # toggle to the other account
+   ```
+   Then exit Codex and run `codex resume <id>` (printed by `!cs`) or `codex`.
 
 ## Commands
 
 | Command | Alias | Description |
 | --- | --- | --- |
-| `codex-switch` / `pick` | `p` | Interactive `fzf` account picker (with numbered fallback) |
+| `codex-switch` / `pick` | `p` | Interactive `fzf` account picker (non-TTY lists accounts) |
 | `codex-switch save <name>` | `s` | Save current `~/.codex/auth.json` as `<name>` |
 | `codex-switch add <name>` | `a` | Log in to a new account and save as `<name>` |
 | `codex-switch reauth <name>` | `refresh` | Re-authenticate a revoked/expired saved account in browser |
 | `codex-switch check` | `doctor` | Check live token health (`VALID` / `REVOKED`) for all saved accounts |
-| `codex-switch use <name>` | `switch`, `u` | Switch directly to `<name>` without picker |
+| `codex-switch <name>` / `use` | `switch`, `u` | Switch directly to `<name>` without picker |
+| `codex-switch next` | `cycle` | Cycle to the next saved account |
 | `codex-switch list` | `ls` | List saved accounts and show active one |
 | `codex-switch current` | `whoami` | Show metadata for active account |
 | `codex-switch remove <name>` | `rm` | Delete saved account `<name>` |

@@ -11,9 +11,12 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import termios
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -386,11 +389,13 @@ def check_account_health(auth_data: dict[str, Any], timeout: float = 5.0) -> tup
             return ("unknown", f"HTTP {resp.status}")
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", "ignore")
-        if exc.code == 401:
+        code = exc.code
+        exc.close()
+        if code == 401:
             if "token_revoked" in body:
                 return ("revoked", "token_revoked")
             return ("expired", "HTTP 401 unauthorized")
-        return ("unknown", f"HTTP {exc.code}")
+        return ("unknown", f"HTTP {code}")
     except Exception as exc:
         return ("unknown", str(exc))
 
@@ -543,8 +548,13 @@ def interactive_pick(codex_home: Path | None = None) -> AccountInfo | None:
     elif sys.stdin.isatty() and sys.stdout.isatty():
         chosen = pick_with_prompt(accounts, active, active_name)
     else:
+        found = find_ancestor_wrapper_state(codex_home)
+        thread_id = os.environ.get("CODEX_THREAD_ID", "")
+        if found is not None and launch_popup_switcher(found[0], thread_id):
+            print("Opened interactive Codex Account Switcher window.")
+            return None
         cmd_list(codex_home)
-        prefix = "!cs" if os.environ.get("CODEX_THREAD_ID") else "cs"
+        prefix = "!cs" if thread_id else "cs"
         print(f"\nNon-interactive shell. Switch with: {prefix} <name>  (or: {prefix} next)")
         return None
 
@@ -811,6 +821,187 @@ def ensure_account_ready_after_switch(
     return (info, status)
 
 
+def has_session_rollout(codex_home: Path, thread_id: str) -> bool:
+    """Return True if Codex has written a session rollout file for thread_id."""
+    if not thread_id:
+        return False
+    sessions_dir = codex_home / "sessions"
+    if not sessions_dir.exists():
+        return False
+    return any(sessions_dir.rglob(f"*{thread_id}.jsonl"))
+
+
+def get_parent_pid_proc(pid: int) -> int | None:
+    """Read parent PID from /proc/<pid>/stat on Linux."""
+    stat_path = Path(f"/proc/{pid}/stat")
+    try:
+        content = stat_path.read_text(encoding="utf-8", errors="ignore")
+        rparen = content.rfind(")")
+        if rparen == -1:
+            return None
+        fields = content[rparen + 2 :].split()
+        if len(fields) < 2:
+            return None
+        return int(fields[1])
+    except Exception:
+        return None
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Return True if process <pid> exists."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def find_ancestor_wrapper_state(codex_home: Path | None = None) -> tuple[int, dict[str, Any]] | None:
+    """Find the active codex-switch wrapper state for the current Codex TUI session."""
+    home = codex_home or get_codex_home()
+    pid = os.getpid()
+    seen: set[int] = set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        state_path = home / f".wrapper-{pid}.json"
+        if state_path.exists():
+            try:
+                return (pid, read_json_file(state_path))
+            except Exception:
+                pass
+        ppid = get_parent_pid_proc(pid)
+        if not ppid:
+            break
+        pid = ppid
+
+    # When Codex runs `!` commands via the background app-server daemon, the parent PID
+    # is the daemon rather than the TUI process. Match live wrapper state by cwd/recency.
+    if not os.environ.get("CODEX_THREAD_ID"):
+        return None
+
+    cwd = os.path.realpath(os.getcwd())
+    candidates: list[tuple[bool, float, int, dict[str, Any]]] = []
+    for state_path in home.glob(".wrapper-*.json"):
+        try:
+            state = read_json_file(state_path)
+            codex_pid = int(state.get("codex_pid") or 0)
+            if not is_pid_alive(codex_pid):
+                state_path.unlink(missing_ok=True)
+                continue
+            state_cwd = os.path.realpath(str(state.get("cwd") or "")) if state.get("cwd") else ""
+            started_at = float(state.get("started_at") or 0.0)
+            candidates.append((state_cwd == cwd, started_at, codex_pid, state))
+        except Exception:
+            continue
+
+    if not candidates:
+        return None
+    cwd_matches = [c for c in candidates if c[0]]
+    pool = cwd_matches if cwd_matches else (candidates if len(candidates) == 1 else [])
+    if not pool:
+        return None
+    pool.sort(key=lambda c: c[1], reverse=True)
+    _, _, best_pid, best_state = pool[0]
+    return (best_pid, best_state)
+
+
+def request_codex_restart(
+    codex_pid: int,
+    thread_id: str,
+    account_name: str,
+    codex_home: Path | None = None,
+) -> bool:
+    """Signal the parent codex wrapper to restart Codex and resume thread_id."""
+    home = codex_home or get_codex_home()
+    state_path = home / f".wrapper-{codex_pid}.json"
+    if not state_path.exists():
+        return False
+    try:
+        state = read_json_file(state_path)
+        restart_path = Path(str(state["restart_file"]))
+        atomic_write_secret(
+            restart_path,
+            {"thread_id": thread_id, "account": account_name},
+        )
+        os.kill(codex_pid, signal.SIGTERM)
+        return True
+    except Exception:
+        return False
+
+
+def launch_popup_switcher(codex_pid: int, thread_id: str) -> bool:
+    """Open an interactive terminal window running codex-switch for !cs inside Codex TUI."""
+    if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+        return False
+
+    self_cmd = shutil.which("codex-switch") or os.path.realpath(__file__)
+    inner = [self_cmd, "pick", "--codex-pid", str(codex_pid), "--thread-id", thread_id]
+
+    term_cmd: list[str] | None = None
+    if shutil.which("xdg-terminal-exec"):
+        term_cmd = ["xdg-terminal-exec", "--title=Codex Account Switcher", "--", *inner]
+    else:
+        for term, flag in (
+            ("foot", "--title=Codex Account Switcher"),
+            ("kitty", "--title=Codex Account Switcher"),
+            ("alacritty", "-t"),
+            ("ghostty", "-e"),
+            ("wezterm", "start"),
+        ):
+            if shutil.which(term):
+                if term == "alacritty":
+                    term_cmd = [term, "-t", "Codex Account Switcher", "-e", *inner]
+                elif term == "ghostty":
+                    term_cmd = [term, "-e", *inner]
+                elif term == "wezterm":
+                    term_cmd = [term, "start", "--", *inner]
+                else:
+                    term_cmd = [term, flag, *inner]
+                break
+
+    if not term_cmd:
+        return False
+
+    try:
+        subprocess.Popen(
+            term_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def maybe_trigger_attached_restart(
+    info: AccountInfo,
+    codex_pid: int | None = None,
+    thread_id: str | None = None,
+    codex_home: Path | None = None,
+) -> bool:
+    """If attached to an active Codex TUI wrapper, trigger immediate restart + resume."""
+    home = codex_home or get_codex_home()
+    target_pid = codex_pid
+    target_thread = thread_id or os.environ.get("CODEX_THREAD_ID", "")
+    if target_pid is None:
+        found = find_ancestor_wrapper_state(home)
+        if found is None:
+            return False
+        target_pid, _ = found
+
+    if request_codex_restart(target_pid, target_thread, info.name, codex_home=home):
+        print(f"Restarting Codex with '{info.name}' and resuming chat...")
+        sys.stdout.flush()
+        return True
+    return False
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -823,6 +1014,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pick.add_argument("-r", "--run", action="store_true", help="Launch codex after switching")
     p_pick.add_argument("--resume", action="store_true", help="Launch `codex resume --last` after switching")
     p_pick.add_argument("--no-check", action="store_true", help="Skip live token check after switching")
+    p_pick.add_argument("--codex-pid", type=int, default=None, help=argparse.SUPPRESS)
+    p_pick.add_argument("--thread-id", default="", help=argparse.SUPPRESS)
 
     p_save = sub.add_parser("save", aliases=["s"], help="Save current active login as <name>")
     p_save.add_argument("name", help="Profile label (e.g. work, personal, google1)")
@@ -865,8 +1058,21 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def restore_terminal_state(fd: int, saved_termios: list[Any] | None) -> None:
+    """Restore terminal attributes and exit alt-screen after a child TUI terminates."""
+    if saved_termios is not None:
+        try:
+            termios.tcsetattr(fd, termios.TCSADRAIN, saved_termios)
+        except Exception:
+            pass
+    try:
+        os.write(sys.stdout.fileno(), b"\x1b[?1049l\x1b[?25h\x1b[0m")
+    except Exception:
+        pass
+
+
 def run_as_codex_wrapper(argv: list[str]) -> int:
-    """Transparently wrap `codex` so it always uses the active `cs` account."""
+    """Transparently wrap `codex` so it always uses the active `cs` account and supports hot restart."""
     passthru_cmds = {
         "login",
         "logout",
@@ -879,10 +1085,26 @@ def run_as_codex_wrapper(argv: list[str]) -> int:
         "doctor",
         "features",
         "update",
+        "exec",
+        "e",
+        "review",
+        "mcp",
+        "plugin",
+        "app-server",
+        "remote-control",
+        "sandbox",
+        "debug",
+        "queue",
+        "archive",
+        "delete",
+        "unarchive",
+        "migrate-rollouts",
+        "migrate-nfs-db",
+        "exec-server",
     }
     first = argv[0] if argv else ""
+    home = get_codex_home()
     if first not in passthru_cmds:
-        home = get_codex_home()
         # Preserve any login done directly via `codex` so switching later never loses it.
         sync_active_to_saved(home, auto_save_unsaved=True)
         active = get_active_info(home)
@@ -902,7 +1124,72 @@ def run_as_codex_wrapper(argv: list[str]) -> int:
                     return 1
         if daemon_is_stale_for_auth(home):
             restart_codex_daemon_if_running(home)
-    return run_codex_cli(argv)
+
+    if first in passthru_cmds or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return run_codex_cli(argv)
+
+    codex_bin = find_codex_binary()
+    if not codex_bin:
+        print("Error: `codex` binary not found in PATH.", file=sys.stderr)
+        return 127
+
+    env = os.environ.copy()
+    env.setdefault("CODEX_HOME", str(home))
+    current_args = list(argv)
+
+    try:
+        stdin_fd = sys.stdin.fileno()
+        saved_termios = termios.tcgetattr(stdin_fd)
+    except Exception:
+        stdin_fd = -1
+        saved_termios = None
+
+    while True:
+        if daemon_is_stale_for_auth(home):
+            restart_codex_daemon_if_running(home)
+
+        proc = subprocess.Popen([codex_bin, *current_args], env=env)
+        state_path = home / f".wrapper-{proc.pid}.json"
+        restart_path = home / f".restart-{proc.pid}.json"
+        restart_path.unlink(missing_ok=True)
+        try:
+            atomic_write_secret(
+                state_path,
+                {
+                    "codex_pid": proc.pid,
+                    "wrapper_pid": os.getpid(),
+                    "cwd": os.getcwd(),
+                    "started_at": time.time(),
+                    "restart_file": str(restart_path),
+                },
+            )
+            old_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
+            try:
+                rc = proc.wait()
+            finally:
+                signal.signal(signal.SIGINT, old_sigint)
+        finally:
+            state_path.unlink(missing_ok=True)
+
+        if not restart_path.exists():
+            return rc
+
+        try:
+            restart_data = read_json_file(restart_path)
+        except Exception:
+            restart_data = {}
+        restart_path.unlink(missing_ok=True)
+
+        restore_terminal_state(stdin_fd, saved_termios)
+        thread_id = str(restart_data.get("thread_id") or "")
+        account = str(restart_data.get("account") or "")
+        restart_codex_daemon_if_running(home)
+        if thread_id and has_session_rollout(home, thread_id):
+            current_args = ["resume", thread_id]
+        else:
+            current_args = []
+        if account:
+            print(f"\nSwitched to '{account}'. Restarting Codex...")
 
 
 def next_account_name(codex_home: Path | None = None) -> str:
@@ -971,6 +1258,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Active: '{info.name}' ({info.email}, {info.plan}) [{status.upper()}].")
             if status in ("revoked", "expired"):
                 return 1
+            if maybe_trigger_attached_restart(
+                info,
+                codex_pid=getattr(args, "codex_pid", None),
+                thread_id=getattr(args, "thread_id", ""),
+            ):
+                return 0
             if getattr(args, "resume", False):
                 return run_codex_cli(["resume", "--last"])
             if getattr(args, "run", False):
@@ -998,7 +1291,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Active: '{info.name}' ({info.email}, {info.plan}) [{status.upper()}].")
             if status in ("revoked", "expired"):
                 return 1
-            print_inside_codex_notice()
+            if not maybe_trigger_attached_restart(info):
+                print_inside_codex_notice()
             if args.resume:
                 return run_codex_cli(["resume", "--last"])
             if args.run:

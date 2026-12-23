@@ -254,6 +254,60 @@ class TestCodexSwitch(unittest.TestCase):
         with patch("sys.stdin.isatty", return_value=False), patch("sys.stdout.isatty", return_value=False):
             self.assertIsNone(cs.interactive_pick(codex_home=self.home))
 
+    def test_attached_restart_and_session_rollout(self) -> None:
+        tid = "01a2a323-7f5b-7803-a0ae-e944450d00e7"
+        self.assertFalse(cs.has_session_rollout(self.home, tid))
+        rollout_dir = self.home / "sessions" / "2026" / "12" / "23"
+        rollout_dir.mkdir(parents=True)
+        (rollout_dir / f"rollout-2026-12-23T19-12-23-{tid}.jsonl").write_text("{}\n", encoding="utf-8")
+        self.assertTrue(cs.has_session_rollout(self.home, tid))
+
+        codex_pid = 999999
+        restart_file = self.home / f".restart-{codex_pid}.json"
+        cs.atomic_write_secret(
+            self.home / f".wrapper-{codex_pid}.json",
+            {"codex_pid": codex_pid, "wrapper_pid": 888888, "restart_file": str(restart_file)},
+        )
+        with patch("os.kill") as mock_kill:
+            self.assertTrue(cs.request_codex_restart(codex_pid, tid, "work", codex_home=self.home))
+            mock_kill.assert_called_once()
+        data = cs.read_json_file(restart_file)
+        self.assertEqual(data["thread_id"], tid)
+        self.assertEqual(data["account"], "work")
+
+    def test_find_wrapper_state_via_cwd_for_daemon_child(self) -> None:
+        live_pid = os.getpid()
+        state_file = self.home / f".wrapper-{live_pid}.json"
+        cs.atomic_write_secret(
+            state_file,
+            {
+                "codex_pid": live_pid,
+                "wrapper_pid": live_pid,
+                "cwd": os.getcwd(),
+                "started_at": 100.0,
+                "restart_file": str(self.home / f".restart-{live_pid}.json"),
+            },
+        )
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": "tid-daemon"}):
+            found = cs.find_ancestor_wrapper_state(codex_home=self.home)
+            self.assertIsNotNone(found)
+            assert found is not None
+            self.assertEqual(found[0], live_pid)
+
+    def test_launch_popup_switcher_builds_terminal_command(self) -> None:
+        with (
+            patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-1"}),
+            patch("shutil.which", side_effect=lambda x: f"/usr/bin/{x}" if x in ("codex-switch", "xdg-terminal-exec") else None),
+            patch("subprocess.Popen") as mock_popen,
+        ):
+            self.assertTrue(cs.launch_popup_switcher(4242, "tid-1"))
+            cmd = mock_popen.call_args[0][0]
+            self.assertEqual(cmd[0], "xdg-terminal-exec")
+            self.assertIn("--codex-pid", cmd)
+            self.assertIn("4242", cmd)
+            self.assertIn("--thread-id", cmd)
+            self.assertIn("tid-1", cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

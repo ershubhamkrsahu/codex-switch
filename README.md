@@ -34,11 +34,10 @@ Open a new terminal once after installing.
    ```
 4. Inside an open Codex TUI (`!` shell mode):
    ```text
-   !cs         # list accounts + show active
-   !cs <name>  # switch directly
-   !cs next    # toggle to the other account
+   !cs         # opens interactive picker popup window and auto-restarts/resumes chat on switch
+   !cs <name>  # switches directly and auto-restarts/resumes the same chat
+   !cs next    # cycles to the other account and auto-restarts/resumes the same chat
    ```
-   Then exit Codex and run `codex resume <id>` (printed by `!cs`) or `codex`.
 
 ## Commands
 

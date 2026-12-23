@@ -158,8 +158,11 @@ def parse_auth_info(name: str, path: Path, auth_data: dict[str, Any]) -> Account
 
 def read_json_file(path: Path) -> dict[str, Any]:
     """Read and validate a JSON object file."""
-    with path.open("r", encoding="utf-8") as f:
-        data = json.load(f)
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object in {path}")
     return data
@@ -481,12 +484,15 @@ def pick_with_fzf(
         "--preview=printf '%b' {3}",
         "--preview-window=right:42%:wrap",
     ]
-    proc = subprocess.run(
-        cmd,
-        input="\n".join(lines),
-        text=True,
-        stdout=subprocess.PIPE,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            input="\n".join(lines),
+            text=True,
+            stdout=subprocess.PIPE,
+        )
+    except (KeyboardInterrupt, OSError):
+        return None
     if proc.returncode != 0 or not proc.stdout.strip():
         return None
     return proc.stdout.strip().split("\t", 1)[0]
@@ -526,14 +532,23 @@ def pick_with_prompt(
     return None
 
 
-def prompt_profile_name(default_name: str) -> str:
-    """Prompt user for a profile name with an auto-generated default."""
-    try:
-        raw = input(f"Profile name [{default_name}]: ").strip()
-    except (EOFError, KeyboardInterrupt):
-        print()
-        return default_name
-    return validate_name(raw) if raw else default_name
+def prompt_profile_name(default_name: str) -> str | None:
+    """Prompt user for a profile name with an auto-generated default (None if cancelled)."""
+    while True:
+        try:
+            raw = input(f"Profile name [{default_name}]: ").strip()
+        except EOFError:
+            print()
+            return default_name
+        except KeyboardInterrupt:
+            print()
+            return None
+        if not raw:
+            return default_name
+        try:
+            return validate_name(raw)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
 
 
 def interactive_pick(codex_home: Path | None = None) -> AccountInfo | None:
@@ -565,6 +580,9 @@ def interactive_pick(codex_home: Path | None = None) -> AccountInfo | None:
         if active is None:
             raise FileNotFoundError("No active auth.json found.")
         name = prompt_profile_name(derive_profile_name(active.email, codex_home=codex_home))
+        if not name:
+            print("Cancelled.", file=sys.stderr)
+            return None
         info = save_account(name, codex_home=codex_home)
         print(f"Saved current login as '{info.name}' ({info.email}, {info.plan}).")
         return info
@@ -633,7 +651,11 @@ def run_codex_cli(extra_args: list[str], env_override: dict[str, str] | None = N
     env.setdefault("CODEX_HOME", str(get_codex_home()))
     if env_override:
         env.update(env_override)
-    os.execvpe(codex_bin, [codex_bin, *extra_args], env)
+    try:
+        os.execvpe(codex_bin, [codex_bin, *extra_args], env)
+    except OSError as exc:
+        print(f"Error: Failed to launch codex ({codex_bin}): {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -704,7 +726,14 @@ def cmd_add(name: str | None = None, force: bool = False, codex_home: Path | Non
         env = os.environ.copy()
         env["CODEX_HOME"] = tmp_dir
         # Login in isolated CODEX_HOME so `codex logout` is never called and prior tokens stay valid.
-        login_res = subprocess.run([codex_bin, "login"], env=env, check=False)
+        try:
+            login_res = subprocess.run([codex_bin, "login"], env=env, check=False)
+        except KeyboardInterrupt:
+            print("\nLogin cancelled. Existing accounts unchanged.", file=sys.stderr)
+            return 130
+        except OSError as exc:
+            print(f"Error: Could not start `codex login`: {exc}", file=sys.stderr)
+            return 1
         if login_res.returncode != 0:
             print("`codex login` failed or was cancelled.", file=sys.stderr)
             return login_res.returncode
@@ -718,6 +747,9 @@ def cmd_add(name: str | None = None, force: bool = False, codex_home: Path | Non
 
     new_info = parse_auth_info("new", home / "auth.json", new_data)
     final_name = name or prompt_profile_name(derive_profile_name(new_info.email, codex_home=home))
+    if not final_name:
+        print("Cancelled. New account was not saved.", file=sys.stderr)
+        return 130
     if name is None:
         validate_name(final_name)
 
@@ -1148,7 +1180,11 @@ def run_as_codex_wrapper(argv: list[str]) -> int:
         if daemon_is_stale_for_auth(home):
             restart_codex_daemon_if_running(home)
 
-        proc = subprocess.Popen([codex_bin, *current_args], env=env)
+        try:
+            proc = subprocess.Popen([codex_bin, *current_args], env=env)
+        except OSError as exc:
+            print(f"Error: Failed to launch codex ({codex_bin}): {exc}", file=sys.stderr)
+            return 1
         state_path = home / f".wrapper-{proc.pid}.json"
         restart_path = home / f".restart-{proc.pid}.json"
         restart_path.unlink(missing_ok=True)
@@ -1239,14 +1275,14 @@ def normalize_argv(raw_argv: list[str]) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint."""
-    if argv is None and Path(sys.argv[0]).name == "codex":
-        return run_as_codex_wrapper(sys.argv[1:])
-
-    raw_argv = sys.argv[1:] if argv is None else argv
-    parser = build_parser()
-    args = parser.parse_args(normalize_argv(raw_argv))
-
     try:
+        if argv is None and Path(sys.argv[0]).name == "codex":
+            return run_as_codex_wrapper(sys.argv[1:])
+
+        raw_argv = sys.argv[1:] if argv is None else argv
+        parser = build_parser()
+        args = parser.parse_args(normalize_argv(raw_argv))
+
         cmd = args.command or "pick"
 
         if cmd in ("pick", "p"):
@@ -1327,7 +1363,12 @@ def main(argv: list[str] | None = None) -> int:
 
         parser.print_help()
         return 1
-    except (ValueError, FileNotFoundError, FileExistsError) as exc:
+    except KeyboardInterrupt:
+        print("\nCancelled.", file=sys.stderr)
+        return 130
+    except BrokenPipeError:
+        return 0
+    except (ValueError, FileNotFoundError, FileExistsError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

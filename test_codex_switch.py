@@ -308,6 +308,29 @@ class TestCodexSwitch(unittest.TestCase):
             self.assertIn("--thread-id", cmd)
             self.assertIn("tid-1", cmd)
 
+    def test_graceful_errors_and_ctrl_c(self) -> None:
+        with patch("codex_switch.find_codex_binary", return_value="/usr/bin/codex"), patch(
+            "subprocess.run", side_effect=KeyboardInterrupt
+        ):
+            self.assertEqual(cs.cmd_add("work", codex_home=self.home), 130)
+
+        with patch("codex_switch.interactive_pick", side_effect=KeyboardInterrupt):
+            self.assertEqual(cs.main([]), 130)
+
+        with patch("subprocess.run", side_effect=KeyboardInterrupt):
+            self.assertIsNone(cs.pick_with_fzf([], None, None))
+
+        bad_json = self.home / "bad.json"
+        bad_json.write_text("{not json", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            cs.read_json_file(bad_json)
+
+        with patch("builtins.input", side_effect=["bad name", "good-name"]):
+            self.assertEqual(cs.prompt_profile_name("fallback"), "good-name")
+
+        with patch("builtins.input", side_effect=KeyboardInterrupt):
+            self.assertIsNone(cs.prompt_profile_name("fallback"))
+
 
 if __name__ == "__main__":
     unittest.main()

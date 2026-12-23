@@ -331,6 +331,31 @@ class TestCodexSwitch(unittest.TestCase):
         with patch("builtins.input", side_effect=KeyboardInterrupt):
             self.assertIsNone(cs.prompt_profile_name("fallback"))
 
+    def test_fzf_expect_shortcuts_and_expiry_formatting(self) -> None:
+        self.assertEqual(cs.format_expiry_remaining(None), "-")
+        self.assertEqual(cs.format_expiry_remaining(0), "Expired")
+
+        auth = make_auth("a@example.com", "plus", "acc-a", "owner-a")
+        cs.atomic_write_secret(self.home / "auth.json", auth)
+        acc = cs.save_account("alpha", codex_home=self.home)
+
+        fake_proc = unittest.mock.MagicMock(returncode=0)
+        fake_proc.stdout = "\nalpha\tdisplay\tpreview\n"
+        with patch("subprocess.run", return_value=fake_proc):
+            self.assertEqual(cs.pick_with_fzf([acc], acc, "alpha"), "alpha")
+
+        fake_proc.stdout = "ctrl-a\nalpha\tdisplay\tpreview\n"
+        with patch("subprocess.run", return_value=fake_proc):
+            self.assertEqual(cs.pick_with_fzf([acc], acc, "alpha"), cs.ACTION_ADD)
+
+        fake_proc.stdout = "ctrl-r\nalpha\tdisplay\tpreview\n"
+        with patch("subprocess.run", return_value=fake_proc):
+            self.assertEqual(cs.pick_with_fzf([acc], acc, "alpha"), f"{cs.REAUTH_PREFIX}alpha")
+
+        fake_proc.stdout = "ctrl-d\nalpha\tdisplay\tpreview\n"
+        with patch("subprocess.run", return_value=fake_proc):
+            self.assertEqual(cs.pick_with_fzf([acc], acc, "alpha"), f"{cs.DELETE_PREFIX}alpha")
+
 
 if __name__ == "__main__":
     unittest.main()

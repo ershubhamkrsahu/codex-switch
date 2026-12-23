@@ -51,9 +51,11 @@ Open a new terminal once after installing.
 | `codex-switch <name>` / `use` | `switch`, `u` | Switch directly to `<name>` without picker |
 | `codex-switch next` | `cycle` | Cycle to the next saved account |
 | `codex-switch list` | `ls` | List saved accounts and show active one |
-| `codex-switch current` | `whoami` | Show metadata for active account |
+| `codex-switch current` | `whoami`, `status` | Show metadata & token TTL for active account |
 | `codex-switch remove <name>` | `rm` | Delete saved account `<name>` |
 | `codex-switch exec <name> [-- args]` | `x` | Run `codex` in an isolated `CODEX_HOME` profile (concurrent sessions) |
+
+**Picker shortcuts (`cs`):** `Enter` switch · `Ctrl-A` add via browser · `Ctrl-R` re-auth selected · `Ctrl-D` remove selected · `Esc` quit.
 
 ## Security
 

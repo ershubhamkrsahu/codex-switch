@@ -19,15 +19,44 @@ import termios
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+VERSION = "1.1.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 RESERVED_NAMES = {".", "..", "current", "active", "default"}
 ACTION_ADD = "__ACTION_ADD__"
 ACTION_SAVE_CURRENT = "__ACTION_SAVE_CURRENT__"
+ACTION_CHECK = "__ACTION_CHECK__"
+REAUTH_PREFIX = "__REAUTH__:"
+DELETE_PREFIX = "__DELETE__:"
+
+ANSI_RESET = "\033[0m"
+ANSI_BOLD = "\033[1m"
+ANSI_DIM = "\033[2m"
+ANSI_RED = "\033[31m"
+ANSI_GREEN = "\033[32m"
+ANSI_YELLOW = "\033[33m"
+ANSI_CYAN = "\033[36m"
+ANSI_BRIGHT_CYAN = "\033[96m"
+ANSI_BRIGHT_WHITE = "\033[97m"
+
+
+def color_enabled() -> bool:
+    """Return True if ANSI color output should be used on stdout."""
+    if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
+        return False
+    return sys.stdout.isatty()
+
+
+def style(text: str, *codes: str, force: bool = False) -> str:
+    """Wrap text in ANSI escape codes when enabled."""
+    if not codes or (not force and not color_enabled()):
+        return text
+    return f"{''.join(codes)}{text}{ANSI_RESET}"
 
 
 @dataclass(frozen=True)
@@ -43,6 +72,8 @@ class AccountInfo:
     login_owner_id: str
     last_refresh: str
     fingerprint: str
+    access_exp: int | None = None
+    provenance: str = "-"
 
 
 def get_codex_home() -> Path:
@@ -130,6 +161,7 @@ def parse_auth_info(name: str, path: Path, auth_data: dict[str, Any]) -> Account
     tokens = auth_data.get("tokens") if isinstance(auth_data.get("tokens"), dict) else {}
 
     id_claims = decode_jwt_payload(str(tokens.get("id_token") or ""))
+    access_claims = decode_jwt_payload(str(tokens.get("access_token") or ""))
     auth_claims = id_claims.get("https://api.openai.com/auth")
     if not isinstance(auth_claims, dict):
         auth_claims = {}
@@ -138,10 +170,22 @@ def parse_auth_info(name: str, path: Path, auth_data: dict[str, Any]) -> Account
     plan = str(auth_claims.get("chatgpt_plan_type") or "-")
     account_id = str(tokens.get("account_id") or auth_claims.get("chatgpt_account_id") or "-")
     login_owner_id = str(tokens.get("login_owner_id") or "-")
+    raw_exp = access_claims.get("exp")
+    access_exp = int(raw_exp) if isinstance(raw_exp, (int, float)) else None
+
+    prov_obj = tokens.get("oauth_provenance")
+    if isinstance(prov_obj, dict):
+        issuer = str(prov_obj.get("issuer") or "")
+        provenance = "openai-oauth" if "openai.com" in issuer else (issuer or "oauth")
+    elif prov_obj:
+        provenance = str(prov_obj)
+    else:
+        provenance = auth_mode
 
     if auth_mode == "api_key" or (auth_data.get("OPENAI_API_KEY") and not tokens):
         email = "API Key"
         plan = "api"
+        provenance = "api_key"
 
     return AccountInfo(
         name=name,
@@ -153,6 +197,8 @@ def parse_auth_info(name: str, path: Path, auth_data: dict[str, Any]) -> Account
         login_owner_id=login_owner_id,
         last_refresh=last_refresh,
         fingerprint=compute_fingerprint(auth_data),
+        access_exp=access_exp,
+        provenance=provenance,
     )
 
 
@@ -423,11 +469,73 @@ def format_last_refresh(raw: str) -> str:
         return raw[:19]
 
 
-def format_row(acc: AccountInfo, is_active: bool) -> str:
+def format_expiry_remaining(access_exp: int | None) -> str:
+    """Format remaining lifetime of an access token."""
+    if access_exp is None:
+        return "-"
+    remaining = int(access_exp - time.time())
+    if remaining <= 0:
+        return "Expired"
+    days, rem = divmod(remaining, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+    if days > 0:
+        return f"{days}d {hours}h left"
+    if hours > 0:
+        return f"{hours}h {mins}m left"
+    return f"{max(1, mins)}m left"
+
+
+def format_row(acc: AccountInfo, is_active: bool, ansi: bool = False) -> str:
     """Format a single account row for display/picker."""
-    marker = "*" if is_active else " "
-    badge = " [ACTIVE]" if is_active else ""
-    return f"{marker} {acc.name:<18} {acc.email:<32} {acc.plan:<10}{badge}"
+    if not ansi:
+        marker = "*" if is_active else " "
+        badge = " [ACTIVE]" if is_active else ""
+        return f"{marker} {acc.name:<18} {acc.email:<32} {acc.plan:<10}{badge}"
+
+    dot = style("●", ANSI_GREEN, ANSI_BOLD, force=True) if is_active else style("○", ANSI_DIM, force=True)
+    name_txt = f"{acc.name:<18}"
+    name_styled = style(name_txt, ANSI_BRIGHT_CYAN, ANSI_BOLD, force=True) if is_active else style(name_txt, ANSI_BRIGHT_WHITE, force=True)
+    email_styled = style(f"{acc.email:<32}", ANSI_DIM if not is_active else ANSI_RESET, force=True) if not is_active else f"{acc.email:<32}"
+    plan_styled = style(f"{acc.plan:<8}", ANSI_CYAN, force=True)
+    badge = f" {style('ACTIVE', ANSI_GREEN, ANSI_BOLD, force=True)}" if is_active else ""
+    return f"{dot} {name_styled} {email_styled} {plan_styled}{badge}"
+
+
+def build_fzf_preview(acc: AccountInfo, is_active: bool) -> str:
+    """Build ANSI-styled preview card for an account inside fzf."""
+    status_badge = (
+        style("● ACTIVE", ANSI_GREEN, ANSI_BOLD, force=True)
+        if is_active
+        else style("○ saved", ANSI_DIM, force=True)
+    )
+    expiry = format_expiry_remaining(acc.access_exp)
+    expiry_styled = (
+        style(expiry, ANSI_RED, ANSI_BOLD, force=True)
+        if expiry == "Expired"
+        else style(expiry, ANSI_GREEN, force=True)
+        if expiry != "-"
+        else "-"
+    )
+    lines = [
+        f"{style('Account Profile', ANSI_BRIGHT_CYAN, ANSI_BOLD, force=True)}   {status_badge}",
+        style("────────────────────────────────────", ANSI_DIM, force=True),
+        f"{style('Profile   :', ANSI_DIM, force=True)} {style(acc.name, ANSI_BOLD, ANSI_BRIGHT_WHITE, force=True)}",
+        f"{style('Email     :', ANSI_DIM, force=True)} {acc.email}",
+        f"{style('Plan      :', ANSI_DIM, force=True)} {style(acc.plan, ANSI_CYAN, force=True)}",
+        f"{style('Auth      :', ANSI_DIM, force=True)} {acc.auth_mode} ({acc.provenance})",
+        f"{style('Token TTL :', ANSI_DIM, force=True)} {expiry_styled}",
+        f"{style('Refreshed :', ANSI_DIM, force=True)} {format_last_refresh(acc.last_refresh)}",
+        f"{style('Account ID:', ANSI_DIM, force=True)} {style(acc.account_id, ANSI_DIM, force=True)}",
+        "",
+        style("Shortcuts", ANSI_BRIGHT_CYAN, ANSI_BOLD, force=True),
+        f"  {style('Enter', ANSI_BOLD, force=True)}   Switch & activate",
+        f"  {style('Ctrl-A', ANSI_BOLD, force=True)}  Add new account (browser)",
+        f"  {style('Ctrl-R', ANSI_BOLD, force=True)}  Re-authenticate selected",
+        f"  {style('Ctrl-D', ANSI_BOLD, force=True)}  Remove selected",
+        f"  {style('Esc', ANSI_BOLD, force=True)}     Cancel",
+    ]
+    return "\n".join(lines).replace("\n", "\\n")
 
 
 def pick_with_fzf(
@@ -439,50 +547,62 @@ def pick_with_fzf(
     lines = []
     for acc in accounts:
         is_active = acc.name == active_name
-        display = format_row(acc, is_active)
-        preview = (
-            f"Profile:   {acc.name}\n"
-            f"Email:     {acc.email}\n"
-            f"Plan:      {acc.plan}\n"
-            f"Auth mode: {acc.auth_mode}\n"
-            f"Account:   {acc.account_id}\n"
-            f"Refreshed: {format_last_refresh(acc.last_refresh)}\n"
-            f"Status:    {'ACTIVE' if is_active else 'saved'}"
-        )
-        escaped_preview = preview.replace("\n", "\\n")
+        display = format_row(acc, is_active, ansi=True)
+        escaped_preview = build_fzf_preview(acc, is_active)
         lines.append(f"{acc.name}\t{display}\t{escaped_preview}")
 
     if active is not None and active_name is None:
-        save_label = f"+ Save current login ({active.email})"
+        save_label = style(f"✦ + Save current login ({active.email})", ANSI_YELLOW, ANSI_BOLD, force=True)
         save_preview = (
-            f"Action:    Save current active login\n"
-            f"Email:     {active.email}\n"
-            f"Plan:      {active.plan}\n"
-            f"Auth mode: {active.auth_mode}"
+            f"{style('Save Current Login', ANSI_YELLOW, ANSI_BOLD, force=True)}\n"
+            f"{style('────────────────────────────────────', ANSI_DIM, force=True)}\n"
+            f"Email : {active.email}\n"
+            f"Plan  : {active.plan}\n"
+            f"Auth  : {active.auth_mode}"
         ).replace("\n", "\\n")
         lines.append(f"{ACTION_SAVE_CURRENT}\t{save_label}\t{save_preview}")
 
-    add_label = "+ Add new account (browser login)"
+    add_label = style("✦ + Add new account (browser login)", ANSI_GREEN, ANSI_BOLD, force=True)
     add_preview = (
-        "Action:    Browser OAuth login\n"
-        "Flow:      1. Saves current login if unsaved\n"
-        "           2. Runs `codex login` in isolated CODEX_HOME\n"
-        "           3. Saves & activates new account"
+        f"{style('Add New Account', ANSI_GREEN, ANSI_BOLD, force=True)}\n"
+        f"{style('────────────────────────────────────', ANSI_DIM, force=True)}\n"
+        "1. Preserves all existing accounts\n"
+        "2. Opens browser OAuth (`codex login`)\n"
+        "3. Auto-names from email & activates"
     ).replace("\n", "\\n")
     lines.append(f"{ACTION_ADD}\t{add_label}\t{add_preview}")
 
+    check_label = style("✦   Check live token health (all)", ANSI_CYAN, force=True)
+    check_preview = (
+        f"{style('Live Health Check', ANSI_CYAN, ANSI_BOLD, force=True)}\n"
+        f"{style('────────────────────────────────────', ANSI_DIM, force=True)}\n"
+        "Checks every saved account against\n"
+        "Codex API without changing active login."
+    ).replace("\n", "\\n")
+    lines.append(f"{ACTION_CHECK}\t{check_label}\t{check_preview}")
+
     cmd = [
         "fzf",
+        "--ansi",
         "--delimiter=\t",
         "--with-nth=2",
-        "--height=50%",
-        "--min-height=14",
+        "--height=65%",
+        "--min-height=16",
         "--layout=reverse",
         "--border=rounded",
-        "--prompt=Codex Account > ",
-        "--header=Select account or action (Enter=confirm, Esc=cancel)",
+        "--border-label= ⚡ Codex Account Switcher ",
+        "--border-label-pos=3",
+        "--padding=0,1",
+        "--margin=1,2",
+        "--info=inline-right",
+        "--pointer=❯ ",
+        "--prompt=  Search > ",
+        "--header=Enter: switch  ·  Ctrl-A: add  ·  Ctrl-R: reauth  ·  Ctrl-D: remove  ·  Esc: quit",
         "--preview=printf '%b' {3}",
-        "--preview-window=right:42%:wrap",
+        "--preview-window=right:46%:wrap:border-rounded",
+        "--preview-label= Account Details ",
+        "--expect=ctrl-a,ctrl-r,ctrl-d",
+        "--color=bg+:#1e293b,fg+:#f8fafc,hl:#38bdf8,hl+:#7dd3fc,border:#475569,label:#38bdf8,header:#94a3b8,prompt:#22d3ee,pointer:#22d3ee,info:#64748b,separator:#334155",
     ]
     try:
         proc = subprocess.run(
@@ -493,9 +613,27 @@ def pick_with_fzf(
         )
     except (KeyboardInterrupt, OSError):
         return None
-    if proc.returncode != 0 or not proc.stdout.strip():
+    if proc.returncode != 0 or not proc.stdout:
         return None
-    return proc.stdout.strip().split("\t", 1)[0]
+
+    out_lines = proc.stdout.splitlines()
+    if len(out_lines) < 2:
+        chosen = out_lines[0].split("\t", 1)[0] if out_lines else ""
+        return chosen or None
+
+    key = out_lines[0].strip()
+    selected = out_lines[1].split("\t", 1)[0].strip()
+    if key == "ctrl-a":
+        return ACTION_ADD
+    if key == "ctrl-r":
+        if selected and not selected.startswith("__"):
+            return f"{REAUTH_PREFIX}{selected}"
+        return None
+    if key == "ctrl-d":
+        if selected and not selected.startswith("__"):
+            return f"{DELETE_PREFIX}{selected}"
+        return None
+    return selected or None
 
 
 def pick_with_prompt(
@@ -553,53 +691,86 @@ def prompt_profile_name(default_name: str) -> str | None:
 
 def interactive_pick(codex_home: Path | None = None) -> AccountInfo | None:
     """Open interactive picker window and switch/add/save the chosen account."""
-    sync_active_to_saved(codex_home, auto_save_unsaved=True)
-    accounts = list_saved_accounts(codex_home)
-    active = get_active_info(codex_home)
-    active_name = find_active_saved_name(accounts, active)
+    while True:
+        sync_active_to_saved(codex_home, auto_save_unsaved=True)
+        accounts = list_saved_accounts(codex_home)
+        active = get_active_info(codex_home)
+        active_name = find_active_saved_name(accounts, active)
 
-    if shutil.which("fzf") and sys.stdin.isatty() and sys.stdout.isatty():
-        chosen = pick_with_fzf(accounts, active, active_name)
-    elif sys.stdin.isatty() and sys.stdout.isatty():
-        chosen = pick_with_prompt(accounts, active, active_name)
-    else:
-        found = find_ancestor_wrapper_state(codex_home)
-        thread_id = os.environ.get("CODEX_THREAD_ID", "")
-        if found is not None and launch_popup_switcher(found[0], thread_id):
-            print("Opened interactive Codex Account Switcher window.")
+        if shutil.which("fzf") and sys.stdin.isatty() and sys.stdout.isatty():
+            chosen = pick_with_fzf(accounts, active, active_name)
+        elif sys.stdin.isatty() and sys.stdout.isatty():
+            chosen = pick_with_prompt(accounts, active, active_name)
+        else:
+            found = find_ancestor_wrapper_state(codex_home)
+            thread_id = os.environ.get("CODEX_THREAD_ID", "")
+            if found is not None and launch_popup_switcher(found[0], thread_id):
+                print("Opened interactive Codex Account Switcher window.")
+                return None
+            cmd_list(codex_home)
+            prefix = "!cs" if thread_id else "cs"
+            print(f"\nNon-interactive shell. Switch with: {prefix} <name>  (or: {prefix} next)")
             return None
-        cmd_list(codex_home)
-        prefix = "!cs" if thread_id else "cs"
-        print(f"\nNon-interactive shell. Switch with: {prefix} <name>  (or: {prefix} next)")
-        return None
 
-    if not chosen:
-        return None
-
-    if chosen == ACTION_SAVE_CURRENT:
-        if active is None:
-            raise FileNotFoundError("No active auth.json found.")
-        name = prompt_profile_name(derive_profile_name(active.email, codex_home=codex_home))
-        if not name:
-            print("Cancelled.", file=sys.stderr)
+        if not chosen:
             return None
-        info = save_account(name, codex_home=codex_home)
-        print(f"Saved current login as '{info.name}' ({info.email}, {info.plan}).")
-        return info
 
-    if chosen == ACTION_ADD:
-        if cmd_add(None, codex_home=codex_home) != 0:
-            return None
-        refreshed = list_saved_accounts(codex_home)
-        new_active = get_active_info(codex_home)
-        matched_name = find_active_saved_name(refreshed, new_active)
-        if matched_name:
+        if chosen == ACTION_CHECK:
+            print()
+            cmd_check(codex_home)
+            try:
+                input("\nPress Enter to return to switcher...")
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return None
+            continue
+
+        if chosen.startswith(DELETE_PREFIX):
+            target = chosen[len(DELETE_PREFIX):]
+            try:
+                ans = input(f"Remove saved account '{target}'? [y/N]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                continue
+            if ans in ("y", "yes"):
+                remove_account(target, codex_home=codex_home)
+                print(style(f"Removed '{target}'.", ANSI_YELLOW))
+            continue
+
+        if chosen.startswith(REAUTH_PREFIX):
+            target = chosen[len(REAUTH_PREFIX):]
+            if cmd_add(target, force=True, codex_home=codex_home) != 0:
+                return None
+            refreshed = list_saved_accounts(codex_home)
             for acc in refreshed:
-                if acc.name == matched_name:
+                if acc.name == target:
                     return acc
-        return new_active
+            return get_active_info(codex_home)
 
-    return switch_account(chosen, codex_home=codex_home)
+        if chosen == ACTION_SAVE_CURRENT:
+            if active is None:
+                raise FileNotFoundError("No active auth.json found.")
+            name = prompt_profile_name(derive_profile_name(active.email, codex_home=codex_home))
+            if not name:
+                print("Cancelled.", file=sys.stderr)
+                return None
+            info = save_account(name, codex_home=codex_home)
+            print(f"Saved current login as '{info.name}' ({info.email}, {info.plan}).")
+            return info
+
+        if chosen == ACTION_ADD:
+            if cmd_add(None, codex_home=codex_home) != 0:
+                return None
+            refreshed = list_saved_accounts(codex_home)
+            new_active = get_active_info(codex_home)
+            matched_name = find_active_saved_name(refreshed, new_active)
+            if matched_name:
+                for acc in refreshed:
+                    if acc.name == matched_name:
+                        return acc
+            return new_active
+
+        return switch_account(chosen, codex_home=codex_home)
 
 
 def prepare_isolated_profile(name: str, codex_home: Path | None = None) -> Path:
@@ -667,13 +838,14 @@ def cmd_list(codex_home: Path | None = None) -> int:
     active_name = find_active_saved_name(accounts, active)
 
     if not accounts:
-        print("No saved accounts. Run `codex-switch save <name>` to save current login.")
+        print("No saved accounts. Run `codex-switch add <name>` to add one.")
         return 0
 
-    print(f"  {'NAME':<18} {'EMAIL':<32} {'PLAN':<10}")
-    print(f"  {'-' * 18} {'-' * 32} {'-' * 10}")
+    use_ansi = color_enabled()
+    print(style(f"  {'NAME':<18} {'EMAIL':<32} {'PLAN':<10}", ANSI_DIM))
+    print(style(f"  {'─' * 18} {'─' * 32} {'─' * 10}", ANSI_DIM))
     for acc in accounts:
-        print(format_row(acc, acc.name == active_name))
+        print(format_row(acc, acc.name == active_name, ansi=use_ansi))
 
     if active and active_name is None:
         print(f"\nNote: Current active login ({active.email}) is not saved yet.")
@@ -688,12 +860,13 @@ def cmd_current(codex_home: Path | None = None) -> int:
         return 1
     accounts = list_saved_accounts(codex_home)
     matched = find_active_saved_name(accounts, active) or "(unsaved)"
-    print(f"Profile:   {matched}")
-    print(f"Email:     {active.email}")
-    print(f"Plan:      {active.plan}")
-    print(f"Auth mode: {active.auth_mode}")
-    print(f"Account:   {active.account_id}")
-    print(f"Refreshed: {format_last_refresh(active.last_refresh)}")
+    print(f"{style('Profile:', ANSI_DIM)}   {style(matched, ANSI_BRIGHT_CYAN, ANSI_BOLD)}")
+    print(f"{style('Email:', ANSI_DIM)}     {active.email}")
+    print(f"{style('Plan:', ANSI_DIM)}      {style(active.plan, ANSI_CYAN)}")
+    print(f"{style('Auth mode:', ANSI_DIM)} {active.auth_mode} ({active.provenance})")
+    print(f"{style('Token TTL:', ANSI_DIM)} {format_expiry_remaining(active.access_exp)}")
+    print(f"{style('Account:', ANSI_DIM)}   {active.account_id}")
+    print(f"{style('Refreshed:', ANSI_DIM)} {format_last_refresh(active.last_refresh)}")
     return 0
 
 
@@ -726,6 +899,7 @@ def cmd_add(name: str | None = None, force: bool = False, codex_home: Path | Non
         env = os.environ.copy()
         env["CODEX_HOME"] = tmp_dir
         # Login in isolated CODEX_HOME so `codex logout` is never called and prior tokens stay valid.
+        print(style("Opening browser for Codex OAuth login... (Ctrl+C to cancel)", ANSI_CYAN))
         try:
             login_res = subprocess.run([codex_bin, "login"], env=env, check=False)
         except KeyboardInterrupt:
@@ -774,7 +948,7 @@ def cmd_add(name: str | None = None, force: bool = False, codex_home: Path | Non
 
 
 def cmd_check(codex_home: Path | None = None) -> int:
-    """Check live token health for all saved accounts."""
+    """Check live token health for all saved accounts concurrently."""
     home = codex_home or get_codex_home()
     accounts = list_saved_accounts(home)
     if not accounts:
@@ -785,16 +959,32 @@ def cmd_check(codex_home: Path | None = None) -> int:
     active_name = find_active_saved_name(accounts, active)
     any_bad = False
 
-    print(f"  {'NAME':<18} {'EMAIL':<30} {'STATUS':<12} {'DETAIL'}")
-    print(f"  {'-' * 18} {'-' * 30} {'-' * 12} {'-' * 20}")
-    for acc in accounts:
+    def _probe(acc: AccountInfo) -> tuple[AccountInfo, str, str]:
         data = read_json_file(acc.path)
         status, detail = check_account_health(data)
-        marker = "*" if acc.name == active_name else " "
-        tag = status.upper()
-        if status in ("revoked", "expired"):
+        return (acc, status, detail)
+
+    with ThreadPoolExecutor(max_workers=min(6, len(accounts))) as pool:
+        results = list(pool.map(_probe, accounts))
+
+    print(style(f"  {'NAME':<18} {'EMAIL':<30} {'STATUS':<12} {'TOKEN TTL':<12} {'DETAIL'}", ANSI_DIM))
+    print(style(f"  {'─' * 18} {'─' * 30} {'─' * 12} {'─' * 12} {'─' * 16}", ANSI_DIM))
+    for acc, status, detail in results:
+        is_active = acc.name == active_name
+        marker = style("●", ANSI_GREEN, ANSI_BOLD) if is_active else style("○", ANSI_DIM)
+        ttl = format_expiry_remaining(acc.access_exp)
+        if status in ("valid", "api_key"):
+            tag = style(f"{status.upper():<12}", ANSI_GREEN, ANSI_BOLD)
+        elif status == "revoked":
             any_bad = True
-        print(f"{marker} {acc.name:<18} {acc.email:<30} {tag:<12} {detail}")
+            tag = style(f"{status.upper():<12}", ANSI_RED, ANSI_BOLD)
+        elif status == "expired":
+            any_bad = True
+            tag = style(f"{status.upper():<12}", ANSI_YELLOW, ANSI_BOLD)
+        else:
+            tag = style(f"{status.upper():<12}", ANSI_DIM)
+        name_col = style(f"{acc.name:<18}", ANSI_BRIGHT_CYAN, ANSI_BOLD) if is_active else f"{acc.name:<18}"
+        print(f"{marker} {name_col} {acc.email:<30} {tag} {ttl:<12} {detail}")
 
     if any_bad:
         print("\nRe-authenticate any REVOKED/EXPIRED account without affecting others:")
@@ -1040,6 +1230,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="codex-switch",
         description="Instant multi-account switcher for OpenAI Codex CLI.",
     )
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {VERSION}")
     sub = parser.add_subparsers(dest="command")
 
     p_pick = sub.add_parser("pick", aliases=["p"], help="Open interactive account picker")
@@ -1074,7 +1265,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_next.add_argument("--no-check", action="store_true", help="Skip live token check after switching")
 
     sub.add_parser("list", aliases=["ls"], help="List saved accounts")
-    sub.add_parser("current", aliases=["whoami"], help="Show active account info")
+    sub.add_parser("current", aliases=["whoami", "status"], help="Show active account info")
 
     p_rm = sub.add_parser("remove", aliases=["rm"], help="Delete a saved account")
     p_rm.add_argument("name", help="Saved profile name to delete")
@@ -1260,7 +1451,7 @@ KNOWN_SUBCOMMANDS = {
     "use", "switch", "u",
     "next", "cycle",
     "list", "ls",
-    "current", "whoami",
+    "current", "whoami", "status",
     "remove", "rm",
     "exec", "x",
 }
@@ -1271,6 +1462,15 @@ def normalize_argv(raw_argv: list[str]) -> list[str]:
     if raw_argv and not raw_argv[0].startswith("-") and raw_argv[0] not in KNOWN_SUBCOMMANDS:
         return ["use", *raw_argv]
     return raw_argv
+
+
+def print_active_banner(info: AccountInfo, status: str) -> None:
+    """Print crisp styled active account confirmation."""
+    badge_color = ANSI_GREEN if status in ("valid", "api_key") else (ANSI_RED if status == "revoked" else ANSI_YELLOW)
+    check = style("✓", ANSI_GREEN, ANSI_BOLD) if status in ("valid", "api_key", "unchecked") else style("!", ANSI_YELLOW, ANSI_BOLD)
+    name_s = style(info.name, ANSI_BRIGHT_CYAN, ANSI_BOLD)
+    badge = style(f"[{status.upper()}]", badge_color, ANSI_BOLD)
+    print(f"{check} Active: {name_s} ({info.email} · {info.plan}) {badge}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1291,7 +1491,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             verify = not getattr(args, "no_check", False)
             info, status = ensure_account_ready_after_switch(info, verify=verify)
-            print(f"Active: '{info.name}' ({info.email}, {info.plan}) [{status.upper()}].")
+            print_active_banner(info, status)
             if status in ("revoked", "expired"):
                 return 1
             if maybe_trigger_attached_restart(
@@ -1324,7 +1524,7 @@ def main(argv: list[str] | None = None) -> int:
             target_name = next_account_name() if cmd in ("next", "cycle") else args.name
             info = switch_account(target_name)
             info, status = ensure_account_ready_after_switch(info, verify=not args.no_check)
-            print(f"Active: '{info.name}' ({info.email}, {info.plan}) [{status.upper()}].")
+            print_active_banner(info, status)
             if status in ("revoked", "expired"):
                 return 1
             if not maybe_trigger_attached_restart(info):
@@ -1338,7 +1538,7 @@ def main(argv: list[str] | None = None) -> int:
         if cmd in ("list", "ls"):
             return cmd_list()
 
-        if cmd in ("current", "whoami"):
+        if cmd in ("current", "whoami", "status"):
             return cmd_current()
 
         if cmd in ("remove", "rm"):

@@ -198,6 +198,17 @@ class TestCodexSwitch(unittest.TestCase):
             _, status = cs.ensure_account_ready_after_switch(info, verify=True, codex_home=self.home)
             self.assertEqual(status, "revoked")
 
+    def test_find_codex_binary_skips_local_bin_and_omarchy(self) -> None:
+        fake_path = os.pathsep.join([
+            str(Path.home() / ".local" / "bin"),
+            "/home/legion/.local/state/omarchy/agent-accounts/bin",
+            "/usr/bin",
+        ])
+        with patch.dict(os.environ, {"PATH": fake_path}), patch("shutil.which", return_value="/usr/bin/codex") as mock_which:
+            res = cs.find_codex_binary()
+            self.assertEqual(res, "/usr/bin/codex")
+            mock_which.assert_called_once_with("codex", path="/usr/bin")
+
 
 if __name__ == "__main__":
     unittest.main()

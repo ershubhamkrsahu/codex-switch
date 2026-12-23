@@ -543,11 +543,19 @@ def prepare_isolated_profile(name: str, codex_home: Path | None = None) -> Path:
 
 
 def find_codex_binary() -> str | None:
-    """Find the real codex binary, skipping Omarchy account-dispatcher shims."""
+    """Find the real codex binary, skipping this wrapper and Omarchy shims."""
+    self_real = os.path.realpath(__file__)
+    local_bin = os.path.realpath(Path.home() / ".local" / "bin")
     path_dirs = os.environ.get("PATH", "").split(os.pathsep)
-    filtered = [d for d in path_dirs if "/omarchy/agent-accounts/bin" not in d]
-    found = shutil.which("codex", path=os.pathsep.join(filtered))
-    return found or shutil.which("codex")
+    for d in path_dirs:
+        if not d or "/omarchy/agent-accounts/bin" in d:
+            continue
+        if os.path.realpath(d) == local_bin:
+            continue
+        candidate = shutil.which("codex", path=d)
+        if candidate and os.path.realpath(candidate) != self_real:
+            return candidate
+    return None
 
 
 def run_codex_cli(extra_args: list[str], env_override: dict[str, str] | None = None) -> int:
@@ -790,8 +798,47 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def run_as_codex_wrapper(argv: list[str]) -> int:
+    """Transparently wrap `codex` so it always uses the active `cs` account."""
+    passthru_cmds = {
+        "login",
+        "logout",
+        "help",
+        "--help",
+        "-h",
+        "--version",
+        "-V",
+        "completion",
+        "doctor",
+        "features",
+        "update",
+    }
+    first = argv[0] if argv else ""
+    if first not in passthru_cmds:
+        home = get_codex_home()
+        active = get_active_info(home)
+        accounts = list_saved_accounts(home)
+        if active is None and accounts and sys.stdin.isatty() and sys.stdout.isatty():
+            picked = interactive_pick(home)
+            if picked is None:
+                return 1
+            ensure_account_ready_after_switch(picked, verify=True, codex_home=home)
+        elif active is not None and sys.stdin.isatty() and sys.stdout.isatty():
+            matched = find_active_saved_name(accounts, active)
+            if matched:
+                saved_path = get_accounts_dir(home) / f"{matched}.json"
+                info = parse_auth_info(matched, saved_path, read_json_file(saved_path))
+                _, status = ensure_account_ready_after_switch(info, verify=True, codex_home=home)
+                if status in ("revoked", "expired"):
+                    return 1
+    return run_codex_cli(argv)
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint."""
+    if argv is None and Path(sys.argv[0]).name == "codex":
+        return run_as_codex_wrapper(sys.argv[1:])
+
     parser = build_parser()
     args = parser.parse_args(argv)
 

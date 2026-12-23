@@ -1,0 +1,116 @@
+import base64
+import json
+import os
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+
+import codex_switch as cs
+
+
+def make_jwt(payload: dict) -> str:
+    header = base64.urlsafe_b64encode(json.dumps({"alg": "none"}).encode()).decode().rstrip("=")
+    body = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+    return f"{header}.{body}.sig"
+
+
+def make_auth(email: str, plan: str, account_id: str, owner_id: str) -> dict:
+    id_token = make_jwt(
+        {
+            "email": email,
+            "https://api.openai.com/auth": {
+                "chatgpt_plan_type": plan,
+                "chatgpt_account_id": account_id,
+            },
+        }
+    )
+    return {
+        "auth_mode": "chatgpt",
+        "OPENAI_API_KEY": None,
+        "tokens": {
+            "id_token": id_token,
+            "access_token": "acc-secret",
+            "refresh_token": "ref-secret",
+            "oauth_provenance": "google",
+            "login_owner_id": owner_id,
+            "account_id": account_id,
+        },
+        "last_refresh": "2026-12-23T10:00:00Z",
+    }
+
+
+class TestCodexSwitch(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_validate_name_rejects_traversal(self) -> None:
+        for bad in ("", ".", "..", "../evil", "a/b", "foo bar", "current", "active"):
+            with self.assertRaises(ValueError):
+                cs.validate_name(bad)
+        self.assertEqual(cs.validate_name("work-1.google"), "work-1.google")
+
+    def test_save_list_switch_and_permissions(self) -> None:
+        auth1 = make_auth("work@example.com", "plus", "acc-1", "owner-1")
+        auth2 = make_auth("personal@gmail.com", "free", "acc-2", "owner-2")
+
+        cs.atomic_write_secret(self.home / "auth.json", auth1)
+        saved1 = cs.save_account("work", codex_home=self.home)
+        self.assertEqual(saved1.email, "work@example.com")
+        self.assertEqual(saved1.plan, "plus")
+
+        saved_mode = stat.S_IMODE((self.home / "accounts" / "work.json").stat().st_mode)
+        self.assertEqual(saved_mode, 0o600)
+        dir_mode = stat.S_IMODE((self.home / "accounts").stat().st_mode)
+        self.assertEqual(dir_mode, 0o700)
+
+        with self.assertRaises(FileExistsError):
+            cs.save_account("work", force=False, codex_home=self.home)
+
+        cs.atomic_write_secret(self.home / "auth.json", auth2)
+        cs.save_account("personal", codex_home=self.home)
+
+        accounts = cs.list_saved_accounts(codex_home=self.home)
+        self.assertEqual([a.name for a in accounts], ["personal", "work"])
+
+        active = cs.get_active_info(codex_home=self.home)
+        self.assertEqual(cs.find_active_saved_name(accounts, active), "personal")
+
+        switched = cs.switch_account("work", codex_home=self.home)
+        self.assertEqual(switched.email, "work@example.com")
+
+        active_after = cs.get_active_info(codex_home=self.home)
+        self.assertEqual(cs.find_active_saved_name(accounts, active_after), "work")
+        auth_mode = stat.S_IMODE((self.home / "auth.json").stat().st_mode)
+        self.assertEqual(auth_mode, 0o600)
+
+    def test_remove_account(self) -> None:
+        auth1 = make_auth("work@example.com", "plus", "acc-1", "owner-1")
+        cs.atomic_write_secret(self.home / "auth.json", auth1)
+        cs.save_account("work", codex_home=self.home)
+        cs.remove_account("work", codex_home=self.home)
+        self.assertEqual(cs.list_saved_accounts(codex_home=self.home), [])
+        with self.assertRaises(FileNotFoundError):
+            cs.remove_account("work", codex_home=self.home)
+
+    def test_isolated_profile_setup(self) -> None:
+        auth1 = make_auth("work@example.com", "plus", "acc-1", "owner-1")
+        cs.atomic_write_secret(self.home / "auth.json", auth1)
+        (self.home / "config.toml").write_text("model = 'gpt-5'\n", encoding="utf-8")
+        cs.save_account("work", codex_home=self.home)
+
+        profile_dir = cs.prepare_isolated_profile("work", codex_home=self.home)
+        self.assertTrue((profile_dir / "auth.json").exists())
+        self.assertTrue((profile_dir / "config.toml").is_symlink())
+        self.assertEqual(
+            os.path.realpath(profile_dir / "config.toml"),
+            os.path.realpath(self.home / "config.toml"),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -4,32 +4,32 @@ Instant multi-account switcher for OpenAI Codex CLI (`codex-cli`).
 
 Save your logged-in Google/ChatGPT OAuth sessions once (`~/.codex/accounts/*.json`, `0600`) and switch between them instantly via an interactive `fzf` window or CLI — no repeated browser login/logout.
 
-## Install
+## Install (Shareable 1-Step Setup)
+
+Requires: `python3` and `codex` CLI (`fzf` optional, recommended for the picker window).
 
 ```bash
+git clone https://github.com/ershubhamkrsahu/codex-switch.git
+cd codex-switch
 ./install.sh
 ```
 
-This symlinks `codex-switch` (and short alias `cs`) into `~/.local/bin/`.
+`install.sh` automatically:
+- Installs `cs`, `codex-switch`, and a `codex` wrapper in `~/.local/bin/` (adds `~/.local/bin` to `~/.bashrc` / `~/.zshrc` if missing)
+- Installs Codex `/prompts:switch` and `$switch` skill into `~/.codex/`
 
-## Quick Start (Super Easy)
+Open a new terminal once after installing.
 
-Just run:
+## Quick Start
 
-```bash
-cs
-```
-
-The interactive `fzf` window lets you:
-- **Pick any saved account** (`Enter` to switch instantly)
-- **`+ Save current login (<email>)`** (auto-suggests a profile name)
-- **`+ Add new account (browser login)`** (auto-saves current login if unsaved, opens browser OAuth via `codex login`, and saves + activates the new account)
-
-Or launch Codex right after picking/adding:
-```bash
-cs -r        # switch/add and launch codex
-cs --resume  # switch/add and run `codex resume --last`
-```
+1. Run `cs` to open the picker window and pick **+ Add new account (browser login)** (or **+ Save current login**).
+2. Run `codex` anywhere — it automatically uses whichever account is active in `cs` (and auto-prompts browser sign-in if a token is ever revoked/expired).
+3. To switch accounts anytime:
+   ```bash
+   cs          # pick account (verifies keys immediately)
+   cs -r       # pick account and launch codex
+   cs --resume # pick account and resume last session
+   ```
 
 ## Commands
 

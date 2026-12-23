@@ -27,7 +27,17 @@ case ":${PATH}:" in
     echo "PATH check: ${BIN_DIR} is in PATH."
     ;;
   *)
-    echo "Note: Add ${BIN_DIR} to your PATH in ~/.bashrc or ~/.zshrc:"
-    echo "  export PATH=\"\${HOME}/.local/bin:\${PATH}\""
+    LINE='export PATH="$HOME/.local/bin:$PATH"'
+    for rc in "${HOME}/.bashrc" "${HOME}/.zshrc"; do
+      if [[ -f "${rc}" ]] && ! grep -qF '.local/bin' "${rc}"; then
+        printf '\n# Added by codex-switch\n%s\n' "${LINE}" >> "${rc}"
+        echo "Added ${BIN_DIR} to ${rc}"
+      fi
+    done
     ;;
 esac
+
+echo ""
+echo "Done! Open a new terminal (or run 'hash -r' in this one), then run:"
+echo "  cs      # pick or add an account"
+echo "  codex   # launch Codex with the active cs account"

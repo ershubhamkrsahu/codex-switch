@@ -120,5 +120,24 @@ class TestCodexSwitch(unittest.TestCase):
         self.assertEqual(cs.derive_profile_name("user+work@gmail.com", codex_home=self.home), "user-work-2")
 
 
+    def test_switch_syncs_refreshed_tokens_back(self) -> None:
+        auth1 = make_auth("work@example.com", "plus", "acc-1", "owner-1")
+        auth2 = make_auth("personal@gmail.com", "free", "acc-2", "owner-2")
+
+        cs.atomic_write_secret(self.home / "auth.json", auth1)
+        cs.save_account("work", codex_home=self.home)
+        cs.atomic_write_secret(self.home / "auth.json", auth2)
+        cs.save_account("personal", codex_home=self.home)
+
+        # Simulate Codex refreshing personal's tokens in active auth.json
+        auth2_refreshed = make_auth("personal@gmail.com", "free", "acc-2", "owner-2")
+        auth2_refreshed["tokens"]["refresh_token"] = "ref-rotated-new"
+        cs.atomic_write_secret(self.home / "auth.json", auth2_refreshed)
+
+        cs.switch_account("work", codex_home=self.home)
+        saved_personal = cs.read_json_file(self.home / "accounts" / "personal.json")
+        self.assertEqual(saved_personal["tokens"]["refresh_token"], "ref-rotated-new")
+
+
 if __name__ == "__main__":
     unittest.main()

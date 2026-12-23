@@ -256,14 +256,33 @@ def save_account(name: str, force: bool = False, codex_home: Path | None = None)
     return parse_auth_info(name, dest, data)
 
 
+def sync_active_to_saved(codex_home: Path | None = None) -> str | None:
+    """Persist any refreshed tokens in active auth.json back to its matching saved profile."""
+    home = codex_home or get_codex_home()
+    auth_path = home / "auth.json"
+    if not auth_path.exists():
+        return None
+    active = get_active_info(home)
+    if active is None:
+        return None
+    accounts = list_saved_accounts(home)
+    matched = find_active_saved_name(accounts, active)
+    if matched is None:
+        return None
+    data = read_json_file(auth_path)
+    atomic_write_secret(get_accounts_dir(home) / f"{matched}.json", data)
+    return matched
+
+
 def switch_account(name: str, codex_home: Path | None = None) -> AccountInfo:
-    """Switch active auth.json to the saved account <name>."""
+    """Switch active auth.json to the saved account <name>, syncing current tokens first."""
     validate_name(name)
     home = codex_home or get_codex_home()
     src = get_accounts_dir(home) / f"{name}.json"
     if not src.exists():
         raise FileNotFoundError(f"Saved account '{name}' not found.")
 
+    sync_active_to_saved(home)
     data = read_json_file(src)
     auth_path = home / "auth.json"
     lock_path = home / "auth.json.lock"
@@ -334,7 +353,7 @@ def pick_with_fzf(
     add_preview = (
         "Action:    Browser OAuth login\n"
         "Flow:      1. Saves current login if unsaved\n"
-        "           2. Runs `codex logout && codex login`\n"
+        "           2. Runs `codex login` in isolated CODEX_HOME\n"
         "           3. Saves & activates new account"
     ).replace("\n", "\\n")
     lines.append(f"{ACTION_ADD}\t{add_label}\t{add_preview}")
@@ -511,7 +530,7 @@ def cmd_current(codex_home: Path | None = None) -> int:
 
 
 def cmd_add(name: str | None = None, force: bool = False, codex_home: Path | None = None) -> int:
-    """Log out, trigger browser `codex login`, and save under <name> (auto-named if omitted)."""
+    """Run browser `codex login` in an isolated CODEX_HOME (never revoking existing tokens) and save."""
     home = codex_home or get_codex_home()
     if name is not None:
         validate_name(name)
@@ -526,26 +545,47 @@ def cmd_add(name: str | None = None, force: bool = False, codex_home: Path | Non
         backup_name = derive_profile_name(active.email, codex_home=home)
         save_account(backup_name, codex_home=home)
         print(f"Auto-saved current active login ({active.email}) as '{backup_name}'.")
+    else:
+        sync_active_to_saved(home)
 
     codex_bin = shutil.which("codex")
     if not codex_bin:
         print("Error: `codex` binary not found in PATH.", file=sys.stderr)
         return 127
 
-    subprocess.run([codex_bin, "logout"], check=False)
-    login_res = subprocess.run([codex_bin, "login"], check=False)
-    if login_res.returncode != 0:
-        print("`codex login` failed or was cancelled.", file=sys.stderr)
-        return login_res.returncode
+    with tempfile.TemporaryDirectory(prefix="codex-switch-login-") as tmp_dir:
+        os.chmod(tmp_dir, 0o700)
+        env = os.environ.copy()
+        env["CODEX_HOME"] = tmp_dir
+        # Login in isolated CODEX_HOME so `codex logout` is never called and prior tokens stay valid.
+        login_res = subprocess.run([codex_bin, "login"], env=env, check=False)
+        if login_res.returncode != 0:
+            print("`codex login` failed or was cancelled.", file=sys.stderr)
+            return login_res.returncode
 
-    new_active = get_active_info(home)
-    if new_active is None:
-        print("Error: `codex login` finished but no auth.json was created.", file=sys.stderr)
+        tmp_auth = Path(tmp_dir) / "auth.json"
+        if not tmp_auth.exists():
+            print("Error: `codex login` finished but no auth.json was created.", file=sys.stderr)
+            return 1
+
+        new_data = read_json_file(tmp_auth)
+
+    new_info = parse_auth_info("new", home / "auth.json", new_data)
+    final_name = name or prompt_profile_name(derive_profile_name(new_info.email, codex_home=home))
+    if name is None:
+        validate_name(final_name)
+
+    accounts_dir = get_accounts_dir(home)
+    ensure_secure_dir(accounts_dir)
+    dest = accounts_dir / f"{final_name}.json"
+    if dest.exists() and not force:
+        print(f"Account '{final_name}' already exists. Pass --force to overwrite.", file=sys.stderr)
         return 1
 
-    final_name = name or prompt_profile_name(derive_profile_name(new_active.email, codex_home=home))
-    info = save_account(final_name, force=force, codex_home=home)
-    print(f"Saved '{info.name}' ({info.email}, {info.plan}) and set active.")
+    atomic_write_secret(dest, new_data)
+    atomic_write_secret(home / "auth.json", new_data, lock_path=home / "auth.json.lock")
+    saved = parse_auth_info(final_name, dest, new_data)
+    print(f"Saved '{saved.name}' ({saved.email}, {saved.plan}) and set active.")
     return 0
 
 

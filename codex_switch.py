@@ -542,13 +542,22 @@ def prepare_isolated_profile(name: str, codex_home: Path | None = None) -> Path:
     return profile_dir
 
 
+def find_codex_binary() -> str | None:
+    """Find the real codex binary, skipping Omarchy account-dispatcher shims."""
+    path_dirs = os.environ.get("PATH", "").split(os.pathsep)
+    filtered = [d for d in path_dirs if "/omarchy/agent-accounts/bin" not in d]
+    found = shutil.which("codex", path=os.pathsep.join(filtered))
+    return found or shutil.which("codex")
+
+
 def run_codex_cli(extra_args: list[str], env_override: dict[str, str] | None = None) -> int:
     """Execute the codex CLI binary."""
-    codex_bin = shutil.which("codex")
+    codex_bin = find_codex_binary()
     if not codex_bin:
         print("Error: `codex` binary not found in PATH.", file=sys.stderr)
         return 127
     env = os.environ.copy()
+    env.setdefault("CODEX_HOME", str(get_codex_home()))
     if env_override:
         env.update(env_override)
     os.execvpe(codex_bin, [codex_bin, *extra_args], env)
@@ -611,7 +620,7 @@ def cmd_add(name: str | None = None, force: bool = False, codex_home: Path | Non
     else:
         sync_active_to_saved(home)
 
-    codex_bin = shutil.which("codex")
+    codex_bin = find_codex_binary()
     if not codex_bin:
         print("Error: `codex` binary not found in PATH.", file=sys.stderr)
         return 127

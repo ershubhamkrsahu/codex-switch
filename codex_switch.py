@@ -76,6 +76,19 @@ class AccountInfo:
     provenance: str = "-"
 
 
+@dataclass(frozen=True)
+class UsageInfo:
+    """Live token health and rate-limit quota remaining from Codex backend."""
+
+    status: str
+    detail: str
+    primary_left: int | None = None
+    primary_reset_sec: int | None = None
+    secondary_left: int | None = None
+    secondary_reset_sec: int | None = None
+    allowed: bool | None = None
+
+
 def get_codex_home() -> Path:
     """Return the active Codex home directory."""
     env_home = os.environ.get("CODEX_HOME")
@@ -404,6 +417,89 @@ def switch_account(name: str, codex_home: Path | None = None) -> AccountInfo:
     return parse_auth_info(name, src, data)
 
 
+def fetch_account_usage(auth_data: dict[str, Any], timeout: float = 4.0) -> UsageInfo:
+    """Fetch live token health and remaining 5h/7d quota percentages."""
+    auth_mode = str(auth_data.get("auth_mode") or "")
+    if auth_mode == "api_key" or (auth_data.get("OPENAI_API_KEY") and not auth_data.get("tokens")):
+        return UsageInfo(status="api_key", detail="API key configured")
+
+    tokens = auth_data.get("tokens") if isinstance(auth_data.get("tokens"), dict) else {}
+    access_token = str(tokens.get("access_token") or "")
+    account_id = str(tokens.get("account_id") or "")
+    if not access_token:
+        return UsageInfo(status="revoked", detail="missing access_token")
+
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "User-Agent": "codex-cli/0.179.0",
+    }
+    if account_id:
+        headers["ChatGPT-Account-Id"] = account_id
+
+    req = urllib.request.Request(
+        "https://chatgpt.com/backend-api/codex/usage",
+        headers=headers,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if not (200 <= resp.status < 300):
+                return UsageInfo(status="unknown", detail=f"HTTP {resp.status}")
+            payload = json.loads(resp.read().decode("utf-8", "ignore") or "{}")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", "ignore")
+        code = exc.code
+        exc.close()
+        if code == 401:
+            if "token_revoked" in body:
+                return UsageInfo(status="revoked", detail="token_revoked")
+            return UsageInfo(status="expired", detail="HTTP 401 unauthorized")
+        return UsageInfo(status="unknown", detail=f"HTTP {code}")
+    except Exception as exc:
+        return UsageInfo(status="unknown", detail=str(exc))
+
+    rate_limit = payload.get("rate_limit") if isinstance(payload, dict) else None
+    if not isinstance(rate_limit, dict):
+        return UsageInfo(status="valid", detail="OK")
+
+    def _window(win: Any) -> tuple[int | None, int | None]:
+        if not isinstance(win, dict):
+            return (None, None)
+        used = win.get("used_percent")
+        left = max(0, min(100, 100 - int(round(float(used))))) if isinstance(used, (int, float)) else None
+        reset_sec = win.get("reset_after_seconds")
+        rsec = max(0, int(reset_sec)) if isinstance(reset_sec, (int, float)) else None
+        return (left, rsec)
+
+    p_left, p_reset = _window(rate_limit.get("primary_window"))
+    s_left, s_reset = _window(rate_limit.get("secondary_window"))
+    allowed = rate_limit.get("allowed")
+    return UsageInfo(
+        status="valid",
+        detail="OK",
+        primary_left=p_left,
+        primary_reset_sec=p_reset,
+        secondary_left=s_left,
+        secondary_reset_sec=s_reset,
+        allowed=bool(allowed) if allowed is not None else None,
+    )
+
+
+def fetch_all_usage(accounts: list[AccountInfo], timeout: float = 3.5) -> dict[str, UsageInfo]:
+    """Concurrently fetch usage/health for all saved accounts."""
+    if not accounts:
+        return {}
+
+    def _one(acc: AccountInfo) -> tuple[str, UsageInfo]:
+        try:
+            data = read_json_file(acc.path)
+            return (acc.name, fetch_account_usage(data, timeout=timeout))
+        except Exception as exc:
+            return (acc.name, UsageInfo(status="unknown", detail=str(exc)))
+
+    with ThreadPoolExecutor(max_workers=min(6, len(accounts))) as pool:
+        return dict(pool.map(_one, accounts))
+
+
 def check_account_health(auth_data: dict[str, Any], timeout: float = 5.0) -> tuple[str, str]:
     """Check whether an account's access token is accepted by Codex backend.
 
@@ -486,23 +582,78 @@ def format_expiry_remaining(access_exp: int | None) -> str:
     return f"{max(1, mins)}m left"
 
 
-def format_row(acc: AccountInfo, is_active: bool, ansi: bool = False) -> str:
+def format_duration_short(seconds: int | None) -> str:
+    """Format seconds into compact human duration like '4h 12m'."""
+    if seconds is None:
+        return "-"
+    if seconds <= 0:
+        return "now"
+    days, rem = divmod(seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+    if days > 0:
+        return f"{days}d {hours}h"
+    if hours > 0:
+        return f"{hours}h {mins}m"
+    return f"{max(1, mins)}m"
+
+
+def format_quota_bar(pct: int | None, width: int = 10, ansi: bool = False) -> str:
+    """Render a compact progress bar like '[█████████░] 91%'."""
+    if pct is None:
+        return "-"
+    filled = max(0, min(width, round(pct * width / 100)))
+    bar = "█" * filled + "░" * (width - filled)
+    txt = f"[{bar}] {pct}%"
+    if not ansi:
+        return txt
+    color = ANSI_GREEN if pct >= 50 else (ANSI_YELLOW if pct >= 20 else ANSI_RED)
+    return style(txt, color, ANSI_BOLD, force=True)
+
+
+def format_quota_compact(usage: UsageInfo | None, ansi: bool = False) -> str:
+    """Format compact 5h/7d percentage left for list/picker rows."""
+    if usage is None:
+        return ""
+    if usage.status in ("revoked", "expired"):
+        txt = f"[{usage.status.upper()}]"
+        return style(txt, ANSI_RED, ANSI_BOLD, force=True) if ansi else txt
+    parts: list[str] = []
+    for label, pct in (("5h", usage.primary_left), ("7d", usage.secondary_left)):
+        if pct is None:
+            continue
+        seg = f"{label}:{pct:>3}%"
+        if ansi:
+            color = ANSI_GREEN if pct >= 50 else (ANSI_YELLOW if pct >= 20 else ANSI_RED)
+            seg = style(seg, color, force=True)
+        parts.append(seg)
+    return " ".join(parts)
+
+
+def format_row(
+    acc: AccountInfo,
+    is_active: bool,
+    ansi: bool = False,
+    usage: UsageInfo | None = None,
+) -> str:
     """Format a single account row for display/picker."""
+    quota = format_quota_compact(usage, ansi=ansi)
+    quota_col = f"  {quota}" if quota else ""
     if not ansi:
         marker = "*" if is_active else " "
         badge = " [ACTIVE]" if is_active else ""
-        return f"{marker} {acc.name:<18} {acc.email:<32} {acc.plan:<10}{badge}"
+        return f"{marker} {acc.name:<18} {acc.email:<30} {acc.plan:<7}{quota_col}{badge}"
 
     dot = style("●", ANSI_GREEN, ANSI_BOLD, force=True) if is_active else style("○", ANSI_DIM, force=True)
     name_txt = f"{acc.name:<18}"
     name_styled = style(name_txt, ANSI_BRIGHT_CYAN, ANSI_BOLD, force=True) if is_active else style(name_txt, ANSI_BRIGHT_WHITE, force=True)
-    email_styled = style(f"{acc.email:<32}", ANSI_DIM if not is_active else ANSI_RESET, force=True) if not is_active else f"{acc.email:<32}"
-    plan_styled = style(f"{acc.plan:<8}", ANSI_CYAN, force=True)
+    email_styled = style(f"{acc.email:<30}", ANSI_DIM, force=True) if not is_active else f"{acc.email:<30}"
+    plan_styled = style(f"{acc.plan:<7}", ANSI_CYAN, force=True)
     badge = f" {style('ACTIVE', ANSI_GREEN, ANSI_BOLD, force=True)}" if is_active else ""
-    return f"{dot} {name_styled} {email_styled} {plan_styled}{badge}"
+    return f"{dot} {name_styled} {email_styled} {plan_styled}{quota_col}{badge}"
 
 
-def build_fzf_preview(acc: AccountInfo, is_active: bool) -> str:
+def build_fzf_preview(acc: AccountInfo, is_active: bool, usage: UsageInfo | None = None) -> str:
     """Build ANSI-styled preview card for an account inside fzf."""
     status_badge = (
         style("● ACTIVE", ANSI_GREEN, ANSI_BOLD, force=True)
@@ -527,6 +678,21 @@ def build_fzf_preview(acc: AccountInfo, is_active: bool) -> str:
         f"{style('Token TTL :', ANSI_DIM, force=True)} {expiry_styled}",
         f"{style('Refreshed :', ANSI_DIM, force=True)} {format_last_refresh(acc.last_refresh)}",
         f"{style('Account ID:', ANSI_DIM, force=True)} {style(acc.account_id, ANSI_DIM, force=True)}",
+    ]
+    if usage is not None:
+        lines.append("")
+        lines.append(style("Usage Quota", ANSI_BRIGHT_CYAN, ANSI_BOLD, force=True))
+        if usage.status in ("revoked", "expired"):
+            lines.append(f"  {style(usage.status.upper(), ANSI_RED, ANSI_BOLD, force=True)} ({usage.detail})")
+        else:
+            p_bar = format_quota_bar(usage.primary_left, ansi=True)
+            p_rst = format_duration_short(usage.primary_reset_sec)
+            lines.append(f"  5h left : {p_bar}  {style(f'(resets {p_rst})', ANSI_DIM, force=True)}")
+            if usage.secondary_left is not None:
+                s_bar = format_quota_bar(usage.secondary_left, ansi=True)
+                s_rst = format_duration_short(usage.secondary_reset_sec)
+                lines.append(f"  7d left : {s_bar}  {style(f'(resets {s_rst})', ANSI_DIM, force=True)}")
+    lines.extend([
         "",
         style("Shortcuts", ANSI_BRIGHT_CYAN, ANSI_BOLD, force=True),
         f"  {style('Enter', ANSI_BOLD, force=True)}   Switch & activate",
@@ -534,7 +700,7 @@ def build_fzf_preview(acc: AccountInfo, is_active: bool) -> str:
         f"  {style('Ctrl-R', ANSI_BOLD, force=True)}  Re-authenticate selected",
         f"  {style('Ctrl-D', ANSI_BOLD, force=True)}  Remove selected",
         f"  {style('Esc', ANSI_BOLD, force=True)}     Cancel",
-    ]
+    ])
     return "\n".join(lines).replace("\n", "\\n")
 
 
@@ -542,13 +708,15 @@ def pick_with_fzf(
     accounts: list[AccountInfo],
     active: AccountInfo | None,
     active_name: str | None,
+    usage_map: dict[str, UsageInfo] | None = None,
 ) -> str | None:
     """Show interactive fzf window and return chosen account name or action token."""
     lines = []
     for acc in accounts:
         is_active = acc.name == active_name
-        display = format_row(acc, is_active, ansi=True)
-        escaped_preview = build_fzf_preview(acc, is_active)
+        usage = usage_map.get(acc.name) if usage_map else None
+        display = format_row(acc, is_active, ansi=True, usage=usage)
+        escaped_preview = build_fzf_preview(acc, is_active, usage=usage)
         lines.append(f"{acc.name}\t{display}\t{escaped_preview}")
 
     if active is not None and active_name is None:
@@ -698,7 +866,8 @@ def interactive_pick(codex_home: Path | None = None) -> AccountInfo | None:
         active_name = find_active_saved_name(accounts, active)
 
         if shutil.which("fzf") and sys.stdin.isatty() and sys.stdout.isatty():
-            chosen = pick_with_fzf(accounts, active, active_name)
+            usage_map = fetch_all_usage(accounts)
+            chosen = pick_with_fzf(accounts, active, active_name, usage_map=usage_map)
         elif sys.stdin.isatty() and sys.stdout.isatty():
             chosen = pick_with_prompt(accounts, active, active_name)
         else:
@@ -865,6 +1034,18 @@ def cmd_current(codex_home: Path | None = None) -> int:
     print(f"{style('Plan:', ANSI_DIM)}      {style(active.plan, ANSI_CYAN)}")
     print(f"{style('Auth mode:', ANSI_DIM)} {active.auth_mode} ({active.provenance})")
     print(f"{style('Token TTL:', ANSI_DIM)} {format_expiry_remaining(active.access_exp)}")
+    try:
+        usage = fetch_account_usage(read_json_file(active.path), timeout=3.5)
+        if usage.primary_left is not None:
+            p_bar = format_quota_bar(usage.primary_left, ansi=color_enabled())
+            p_rst = format_duration_short(usage.primary_reset_sec)
+            print(f"{style('5h Quota:', ANSI_DIM)}  {p_bar} (resets in {p_rst})")
+        if usage.secondary_left is not None:
+            s_bar = format_quota_bar(usage.secondary_left, ansi=color_enabled())
+            s_rst = format_duration_short(usage.secondary_reset_sec)
+            print(f"{style('7d Quota:', ANSI_DIM)}  {s_bar} (resets in {s_rst})")
+    except Exception:
+        pass
     print(f"{style('Account:', ANSI_DIM)}   {active.account_id}")
     print(f"{style('Refreshed:', ANSI_DIM)} {format_last_refresh(active.last_refresh)}")
     return 0
@@ -948,7 +1129,7 @@ def cmd_add(name: str | None = None, force: bool = False, codex_home: Path | Non
 
 
 def cmd_check(codex_home: Path | None = None) -> int:
-    """Check live token health for all saved accounts concurrently."""
+    """Check live token health and remaining quota % for all saved accounts concurrently."""
     home = codex_home or get_codex_home()
     accounts = list_saved_accounts(home)
     if not accounts:
@@ -959,32 +1140,37 @@ def cmd_check(codex_home: Path | None = None) -> int:
     active_name = find_active_saved_name(accounts, active)
     any_bad = False
 
-    def _probe(acc: AccountInfo) -> tuple[AccountInfo, str, str]:
-        data = read_json_file(acc.path)
-        status, detail = check_account_health(data)
-        return (acc, status, detail)
+    usage_map = fetch_all_usage(accounts)
 
-    with ThreadPoolExecutor(max_workers=min(6, len(accounts))) as pool:
-        results = list(pool.map(_probe, accounts))
-
-    print(style(f"  {'NAME':<18} {'EMAIL':<30} {'STATUS':<12} {'TOKEN TTL':<12} {'DETAIL'}", ANSI_DIM))
-    print(style(f"  {'─' * 18} {'─' * 30} {'─' * 12} {'─' * 12} {'─' * 16}", ANSI_DIM))
-    for acc, status, detail in results:
+    print(style(f"  {'NAME':<18} {'EMAIL':<28} {'STATUS':<10} {'5H LEFT':<9} {'7D LEFT':<9} {'TOKEN TTL':<12}", ANSI_DIM))
+    print(style(f"  {'─' * 18} {'─' * 28} {'─' * 10} {'─' * 9} {'─' * 9} {'─' * 12}", ANSI_DIM))
+    for acc in accounts:
+        u = usage_map.get(acc.name, UsageInfo(status="unknown", detail="-"))
         is_active = acc.name == active_name
         marker = style("●", ANSI_GREEN, ANSI_BOLD) if is_active else style("○", ANSI_DIM)
         ttl = format_expiry_remaining(acc.access_exp)
-        if status in ("valid", "api_key"):
-            tag = style(f"{status.upper():<12}", ANSI_GREEN, ANSI_BOLD)
-        elif status == "revoked":
+        if u.status in ("valid", "api_key"):
+            tag = style(f"{u.status.upper():<10}", ANSI_GREEN, ANSI_BOLD)
+        elif u.status == "revoked":
             any_bad = True
-            tag = style(f"{status.upper():<12}", ANSI_RED, ANSI_BOLD)
-        elif status == "expired":
+            tag = style(f"{u.status.upper():<10}", ANSI_RED, ANSI_BOLD)
+        elif u.status == "expired":
             any_bad = True
-            tag = style(f"{status.upper():<12}", ANSI_YELLOW, ANSI_BOLD)
+            tag = style(f"{u.status.upper():<10}", ANSI_YELLOW, ANSI_BOLD)
         else:
-            tag = style(f"{status.upper():<12}", ANSI_DIM)
+            tag = style(f"{u.status.upper():<10}", ANSI_DIM)
+
+        def _pct(val: int | None) -> str:
+            if val is None:
+                return f"{'-':<9}"
+            s = f"{val}%".ljust(9)
+            if not color_enabled():
+                return s
+            col = ANSI_GREEN if val >= 50 else (ANSI_YELLOW if val >= 20 else ANSI_RED)
+            return style(s, col, ANSI_BOLD)
+
         name_col = style(f"{acc.name:<18}", ANSI_BRIGHT_CYAN, ANSI_BOLD) if is_active else f"{acc.name:<18}"
-        print(f"{marker} {name_col} {acc.email:<30} {tag} {ttl:<12} {detail}")
+        print(f"{marker} {name_col} {acc.email:<28} {tag} {_pct(u.primary_left)} {_pct(u.secondary_left)} {ttl:<12}")
 
     if any_bad:
         print("\nRe-authenticate any REVOKED/EXPIRED account without affecting others:")

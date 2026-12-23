@@ -356,6 +356,37 @@ class TestCodexSwitch(unittest.TestCase):
         with patch("subprocess.run", return_value=fake_proc):
             self.assertEqual(cs.pick_with_fzf([acc], acc, "alpha"), f"{cs.DELETE_PREFIX}alpha")
 
+    def test_fetch_account_usage_parses_quota_percentages(self) -> None:
+        auth = make_auth("a@example.com", "plus", "acc-a", "owner-a")
+        payload = json.dumps({
+            "rate_limit": {
+                "allowed": True,
+                "primary_window": {"used_percent": 9, "reset_after_seconds": 17166},
+                "secondary_window": {"used_percent": 50, "reset_after_seconds": 86400},
+            }
+        }).encode("utf-8")
+
+        class FakeUsageResp:
+            status = 200
+
+            def read(self):
+                return payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with patch("urllib.request.urlopen", return_value=FakeUsageResp()):
+            usage = cs.fetch_account_usage(auth)
+            self.assertEqual(usage.status, "valid")
+            self.assertEqual(usage.primary_left, 91)
+            self.assertEqual(usage.secondary_left, 50)
+            self.assertEqual(cs.format_quota_bar(usage.primary_left), "[█████████░] 91%")
+            self.assertIn("5h: 91%", cs.format_quota_compact(usage))
+            self.assertIn("7d: 50%", cs.format_quota_compact(usage))
+
 
 if __name__ == "__main__":
     unittest.main()

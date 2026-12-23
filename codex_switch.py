@@ -258,8 +258,49 @@ def save_account(name: str, force: bool = False, codex_home: Path | None = None)
     return parse_auth_info(name, dest, data)
 
 
-def sync_active_to_saved(codex_home: Path | None = None) -> str | None:
-    """Persist any refreshed tokens in active auth.json back to its matching saved profile."""
+def restart_codex_daemon_if_running(codex_home: Path | None = None) -> bool:
+    """Restart codex app-server daemon if running so it drops stale in-memory auth."""
+    home = codex_home or get_codex_home()
+    daemon_pid = home / "app-server-daemon" / "daemon.pid"
+    control_sock = home / "app-server-control" / "app-server-control.sock"
+    if not daemon_pid.exists() and not control_sock.exists():
+        return False
+
+    codex_bin = find_codex_binary()
+    if not codex_bin:
+        return False
+
+    env = os.environ.copy()
+    env["CODEX_HOME"] = str(home)
+    try:
+        res = subprocess.run(
+            [codex_bin, "app-server", "daemon", "restart"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def daemon_is_stale_for_auth(codex_home: Path | None = None) -> bool:
+    """Return True if auth.json is newer than the running app-server daemon pid file."""
+    home = codex_home or get_codex_home()
+    auth_path = home / "auth.json"
+    daemon_pid = home / "app-server-daemon" / "daemon.pid"
+    if not auth_path.exists() or not daemon_pid.exists():
+        return False
+    try:
+        return auth_path.stat().st_mtime > daemon_pid.stat().st_mtime
+    except OSError:
+        return False
+
+
+def sync_active_to_saved(codex_home: Path | None = None, auto_save_unsaved: bool = False) -> str | None:
+    """Persist active auth.json back to its matching saved profile (or auto-save if new)."""
     home = codex_home or get_codex_home()
     auth_path = home / "auth.json"
     if not auth_path.exists():
@@ -270,9 +311,12 @@ def sync_active_to_saved(codex_home: Path | None = None) -> str | None:
             return None
         accounts = list_saved_accounts(home)
         matched = find_active_saved_name(accounts, active)
-        if matched is None:
-            return None
         data = read_json_file(auth_path)
+        if matched is None:
+            if not auto_save_unsaved:
+                return None
+            matched = derive_profile_name(active.email, codex_home=home)
+            ensure_secure_dir(get_accounts_dir(home))
         atomic_write_secret(get_accounts_dir(home) / f"{matched}.json", data)
         return matched
     except Exception:
@@ -280,14 +324,14 @@ def sync_active_to_saved(codex_home: Path | None = None) -> str | None:
 
 
 def switch_account(name: str, codex_home: Path | None = None) -> AccountInfo:
-    """Switch active auth.json to the saved account <name>, syncing current tokens first."""
+    """Switch active auth.json to <name>, syncing current tokens and refreshing daemon."""
     validate_name(name)
     home = codex_home or get_codex_home()
     src = get_accounts_dir(home) / f"{name}.json"
     if not src.exists():
         raise FileNotFoundError(f"Saved account '{name}' not found.")
 
-    sync_active_to_saved(home)
+    sync_active_to_saved(home, auto_save_unsaved=True)
     data = read_json_file(src)
     auth_path = home / "auth.json"
     lock_path = home / "auth.json.lock"
@@ -300,6 +344,7 @@ def switch_account(name: str, codex_home: Path | None = None) -> AccountInfo:
             profile_dir / "auth.json", data, lock_path=profile_dir / "auth.json.lock"
         )
 
+    restart_codex_daemon_if_running(home)
     return parse_auth_info(name, src, data)
 
 
@@ -484,6 +529,7 @@ def prompt_profile_name(default_name: str) -> str:
 
 def interactive_pick(codex_home: Path | None = None) -> AccountInfo | None:
     """Open interactive picker window and switch/add/save the chosen account."""
+    sync_active_to_saved(codex_home, auto_save_unsaved=True)
     accounts = list_saved_accounts(codex_home)
     active = get_active_info(codex_home)
     active_name = find_active_saved_name(accounts, active)
@@ -574,6 +620,7 @@ def run_codex_cli(extra_args: list[str], env_override: dict[str, str] | None = N
 
 def cmd_list(codex_home: Path | None = None) -> int:
     """Print saved accounts."""
+    sync_active_to_saved(codex_home, auto_save_unsaved=True)
     accounts = list_saved_accounts(codex_home)
     active = get_active_info(codex_home)
     active_name = find_active_saved_name(accounts, active)
@@ -664,6 +711,12 @@ def cmd_add(name: str | None = None, force: bool = False, codex_home: Path | Non
 
     atomic_write_secret(dest, new_data)
     atomic_write_secret(home / "auth.json", new_data, lock_path=home / "auth.json.lock")
+    profile_dir = get_profiles_dir(home) / final_name
+    if profile_dir.exists():
+        atomic_write_secret(
+            profile_dir / "auth.json", new_data, lock_path=profile_dir / "auth.json.lock"
+        )
+    restart_codex_daemon_if_running(home)
     saved = parse_auth_info(final_name, dest, new_data)
     print(f"Saved '{saved.name}' ({saved.email}, {saved.plan}) and set active.")
     return 0
@@ -816,6 +869,8 @@ def run_as_codex_wrapper(argv: list[str]) -> int:
     first = argv[0] if argv else ""
     if first not in passthru_cmds:
         home = get_codex_home()
+        # Preserve any login done directly via `codex` so switching later never loses it.
+        sync_active_to_saved(home, auto_save_unsaved=True)
         active = get_active_info(home)
         accounts = list_saved_accounts(home)
         if active is None and accounts and sys.stdin.isatty() and sys.stdout.isatty():
@@ -831,6 +886,8 @@ def run_as_codex_wrapper(argv: list[str]) -> int:
                 _, status = ensure_account_ready_after_switch(info, verify=True, codex_home=home)
                 if status in ("revoked", "expired"):
                     return 1
+        if daemon_is_stale_for_auth(home):
+            restart_codex_daemon_if_running(home)
     return run_codex_cli(argv)
 
 

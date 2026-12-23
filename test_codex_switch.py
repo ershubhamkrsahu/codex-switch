@@ -209,6 +209,27 @@ class TestCodexSwitch(unittest.TestCase):
             self.assertEqual(res, "/usr/bin/codex")
             mock_which.assert_called_once_with("codex", path="/usr/bin")
 
+    def test_auto_save_unsaved_active_and_daemon_staleness(self) -> None:
+        auth1 = make_auth("newuser@gmail.com", "plus", "acc-new", "owner-new")
+        cs.atomic_write_secret(self.home / "auth.json", auth1)
+        saved_name = cs.sync_active_to_saved(codex_home=self.home, auto_save_unsaved=True)
+        self.assertEqual(saved_name, "newuser")
+        self.assertTrue((self.home / "accounts" / "newuser.json").exists())
+
+        daemon_dir = self.home / "app-server-daemon"
+        daemon_dir.mkdir(parents=True)
+        pid_file = daemon_dir / "daemon.pid"
+        pid_file.write_text("12345", encoding="utf-8")
+        # Make auth.json newer than daemon.pid
+        now = pid_file.stat().st_mtime + 10
+        os.utime(self.home / "auth.json", (now, now))
+        self.assertTrue(cs.daemon_is_stale_for_auth(codex_home=self.home))
+
+        with patch("codex_switch.find_codex_binary", return_value="/usr/bin/codex"), patch("subprocess.run") as mock_run:
+            mock_run.return_value.returncode = 0
+            self.assertTrue(cs.restart_codex_daemon_if_running(codex_home=self.home))
+            mock_run.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

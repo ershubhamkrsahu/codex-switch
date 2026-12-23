@@ -4,7 +4,8 @@
 
 **Instant multi-account switcher & live quota monitor for OpenAI Codex CLI**
 
-[![Version](https://img.shields.io/badge/version-v1.1.0-38bdf8?style=for-the-badge)](https://github.com/ershubhamkrsahu/codex-switch/releases/tag/v1.1.0)
+[![Version](https://img.shields.io/badge/version-v1.2.0-38bdf8?style=for-the-badge)](https://github.com/ershubhamkrsahu/codex-switch/releases/tag/v1.2.0)
+[![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-818cf8?style=for-the-badge)](#install)
 [![Python](https://img.shields.io/badge/python-3.10%2B-22d3ee?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![Codex CLI](https://img.shields.io/badge/OpenAI-Codex%20CLI-10a37f?style=for-the-badge)](https://github.com/openai/codex)
 [![Zero Dependencies](https://img.shields.io/badge/deps-zero%20pip%20pkgs-a855f7?style=for-the-badge)](#install)
@@ -47,17 +48,34 @@ Logging out and back into OpenAI Codex CLI repeatedly wastes time and **revokes 
 
 ## Install
 
-Requires **Python 3.10+** and **`codex` CLI** (`fzf` optional, strongly recommended for the interactive window). Zero third-party `pip` packages.
+Works on **Linux**, **macOS**, and **Windows**. Requires **Python 3.10+** and **`codex` CLI** (`fzf` optional, strongly recommended for the interactive window). Zero third-party `pip` packages.
 
+### One-Command Remote Install (No Clone Needed)
+
+**Linux / macOS:**
 ```bash
-git clone https://github.com/ershubhamkrsahu/codex-switch.git
-cd codex-switch
-./install.sh
+curl -fsSL https://raw.githubusercontent.com/ershubhamkrsahu/codex-switch/main/install.sh | bash
 ```
 
-`install.sh` automatically:
-1. Symlinks `cs`, `codex-switch`, and the `codex` wrapper into `~/.local/bin/` (and ensures `~/.local/bin` is in `~/.bashrc` / `~/.zshrc`).
-2. Installs `/prompts:switch` and the `$switch` skill into `~/.codex/`.
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/ershubhamkrsahu/codex-switch/main/install.ps1 | iex
+```
+
+**Anywhere via `uv` or `pipx`:**
+```bash
+uv tool install git+https://github.com/ershubhamkrsahu/codex-switch.git
+```
+
+### One-Click / Local Install (From Cloned Repo)
+
+- **Linux:** `./install.sh`
+- **macOS:** double-click **`install.command`** in Finder (or run `./install.sh`)
+- **Windows:** double-click **`install.cmd`** in File Explorer (or run `.\install.ps1`)
+
+The installer automatically:
+1. Installs `cs`, `codex-switch`, and the `codex` wrapper (`~/.local/bin/` on Linux/macOS, `%LOCALAPPDATA%\codex-switch\bin\` on Windows) and adds it to `PATH`.
+2. Installs `/prompts:switch` and the `$switch` skill into `~/.codex/` (`%USERPROFILE%\.codex\`).
 
 Open a new terminal once after installing.
 

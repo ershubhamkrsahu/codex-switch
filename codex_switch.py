@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-import fcntl
+import ctypes
 import hashlib
 import json
 import os
@@ -15,7 +15,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import termios
 import time
 import urllib.error
 import urllib.request
@@ -25,7 +24,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-VERSION = "1.1.0"
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
+
+try:
+    import termios
+except ImportError:
+    termios = None  # type: ignore[assignment]
+
+VERSION = "1.2.0"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 RESERVED_NAMES = {".", "..", "current", "active", "default"}
 ACTION_ADD = "__ACTION_ADD__"
@@ -43,13 +57,38 @@ ANSI_YELLOW = "\033[33m"
 ANSI_CYAN = "\033[36m"
 ANSI_BRIGHT_CYAN = "\033[96m"
 ANSI_BRIGHT_WHITE = "\033[97m"
+_WIN_VT_READY: bool | None = None
+
+
+def _ensure_windows_vt() -> bool:
+    """Enable ANSI VT100 processing on Windows console handles when possible."""
+    global _WIN_VT_READY
+    if _WIN_VT_READY is not None:
+        return _WIN_VT_READY
+    if os.name != "nt":
+        _WIN_VT_READY = True
+        return True
+    try:
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_ulong()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+            _WIN_VT_READY = True
+            return True
+    except Exception:
+        pass
+    _WIN_VT_READY = bool(os.environ.get("WT_SESSION") or os.environ.get("TERM_PROGRAM"))
+    return _WIN_VT_READY
 
 
 def color_enabled() -> bool:
     """Return True if ANSI color output should be used on stdout."""
     if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
         return False
-    return sys.stdout.isatty()
+    if not sys.stdout.isatty():
+        return False
+    return _ensure_windows_vt()
 
 
 def style(text: str, *codes: str, force: bool = False) -> str:
@@ -227,22 +266,32 @@ def read_json_file(path: Path) -> dict[str, Any]:
     return data
 
 
+def _chmod_if_posix(target: int | Path, mode: int) -> None:
+    """Apply POSIX file/dir permissions on non-Windows platforms."""
+    if os.name == "nt":
+        return
+    try:
+        os.chmod(target, mode)
+    except OSError:
+        pass
+
+
 def atomic_write_secret(dest: Path, data: dict[str, Any], lock_path: Path | None = None) -> None:
-    """Atomically write JSON data to dest with 0600 permissions, optionally under flock."""
+    """Atomically write JSON data to dest with 0600 permissions, optionally under file lock."""
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     def _write() -> None:
         fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", dir=str(dest.parent))
         tmp_path = Path(tmp_name)
         try:
-            os.chmod(fd, 0o600)
+            _chmod_if_posix(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
                 f.write("\n")
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_path, dest)
-            os.chmod(dest, 0o600)
+            _chmod_if_posix(dest, 0o600)
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             raise
@@ -250,19 +299,38 @@ def atomic_write_secret(dest: Path, data: dict[str, Any], lock_path: Path | None
     if lock_path is not None:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         with lock_path.open("a+", encoding="utf-8") as lock_file:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            try:
+            if fcntl is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
+                    _write()
+                finally:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            elif msvcrt is not None:
+                locked = False
+                try:
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)  # type: ignore[attr-defined]
+                    locked = True
+                except OSError:
+                    pass
+                try:
+                    _write()
+                finally:
+                    if locked:
+                        try:
+                            lock_file.seek(0)
+                            msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+                        except OSError:
+                            pass
+            else:
                 _write()
-            finally:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
     else:
         _write()
 
 
 def ensure_secure_dir(path: Path) -> None:
-    """Create directory if missing and enforce 0700 permissions."""
+    """Create directory if missing and enforce 0700 permissions on POSIX."""
     path.mkdir(parents=True, exist_ok=True)
-    os.chmod(path, 0o700)
+    _chmod_if_posix(path, 0o700)
 
 
 def list_saved_accounts(codex_home: Path | None = None) -> list[AccountInfo]:
@@ -960,23 +1028,41 @@ def prepare_isolated_profile(name: str, codex_home: Path | None = None) -> Path:
         src = home / shared_name
         dst = profile_dir / shared_name
         if src.exists() and not dst.exists():
-            os.symlink(src, dst)
+            try:
+                os.symlink(src, dst, target_is_directory=src.is_dir())
+            except OSError:
+                if src.is_dir():
+                    shutil.copytree(src, dst, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(src, dst)
 
     return profile_dir
 
 
 def find_codex_binary() -> str | None:
-    """Find the real codex binary, skipping this wrapper and Omarchy shims."""
-    self_real = os.path.realpath(__file__)
-    local_bin = os.path.realpath(Path.home() / ".local" / "bin")
+    """Find the real codex binary, skipping this wrapper, Windows cmd shims, and Omarchy shims."""
+    self_real = os.path.normcase(os.path.realpath(__file__))
+    self_dir = os.path.normcase(os.path.realpath(Path(__file__).resolve().parent))
+    skip_dirs = {
+        os.path.normcase(os.path.realpath(Path.home() / ".local" / "bin")),
+        os.path.normcase(os.path.realpath(Path(self_dir) / "bin")),
+    }
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        skip_dirs.add(os.path.normcase(os.path.realpath(Path(local_app) / "codex-switch" / "bin")))
+
     path_dirs = os.environ.get("PATH", "").split(os.pathsep)
     for d in path_dirs:
-        if not d or "/omarchy/agent-accounts/bin" in d:
+        if not d or "/omarchy/agent-accounts/bin" in d.replace("\\", "/"):
             continue
-        if os.path.realpath(d) == local_bin:
+        if os.path.normcase(os.path.realpath(d)) in skip_dirs:
             continue
         candidate = shutil.which("codex", path=d)
-        if candidate and os.path.realpath(candidate) != self_real:
+        if not candidate:
+            continue
+        cand_real = os.path.normcase(os.path.realpath(candidate))
+        cand_parent = os.path.normcase(os.path.realpath(Path(candidate).resolve().parent))
+        if cand_real != self_real and cand_parent not in skip_dirs:
             return candidate
     return None
 
@@ -992,6 +1078,8 @@ def run_codex_cli(extra_args: list[str], env_override: dict[str, str] | None = N
     if env_override:
         env.update(env_override)
     try:
+        if os.name == "nt":
+            return subprocess.run([codex_bin, *extra_args], env=env, check=False).returncode
         os.execvpe(codex_bin, [codex_bin, *extra_args], env)
     except OSError as exc:
         print(f"Error: Failed to launch codex ({codex_bin}): {exc}", file=sys.stderr)
@@ -1076,7 +1164,7 @@ def cmd_add(name: str | None = None, force: bool = False, codex_home: Path | Non
         return 127
 
     with tempfile.TemporaryDirectory(prefix="codex-switch-login-") as tmp_dir:
-        os.chmod(tmp_dir, 0o700)
+        _chmod_if_posix(tmp_dir, 0o700)
         env = os.environ.copy()
         env["CODEX_HOME"] = tmp_dir
         # Login in isolated CODEX_HOME so `codex logout` is never called and prior tokens stay valid.
@@ -1240,17 +1328,65 @@ def has_session_rollout(codex_home: Path, thread_id: str) -> bool:
 
 
 def get_parent_pid_proc(pid: int) -> int | None:
-    """Read parent PID from /proc/<pid>/stat on Linux."""
+    """Return parent PID cross-platform (Linux /proc, macOS ps, Windows Toolhelp32)."""
     stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.exists():
+        try:
+            content = stat_path.read_text(encoding="utf-8", errors="ignore")
+            rparen = content.rfind(")")
+            if rparen != -1:
+                fields = content[rparen + 2 :].split()
+                if len(fields) >= 2:
+                    return int(fields[1])
+        except Exception:
+            return None
+
+    if os.name == "nt":
+        try:
+            class PROCESSENTRY32(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", ctypes.c_ulong),
+                    ("cntUsage", ctypes.c_ulong),
+                    ("th32ProcessID", ctypes.c_ulong),
+                    ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                    ("th32ModuleID", ctypes.c_ulong),
+                    ("cntThreads", ctypes.c_ulong),
+                    ("th32ParentProcessID", ctypes.c_ulong),
+                    ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", ctypes.c_ulong),
+                    ("szExeFile", ctypes.c_char * 260),
+                ]
+
+            k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+            if snap == -1:
+                return None
+            try:
+                entry = PROCESSENTRY32()
+                entry.dwSize = ctypes.sizeof(PROCESSENTRY32)
+                if k32.Process32First(snap, ctypes.byref(entry)):
+                    while True:
+                        if entry.th32ProcessID == pid:
+                            return int(entry.th32ParentProcessID)
+                        if not k32.Process32Next(snap, ctypes.byref(entry)):
+                            break
+            finally:
+                k32.CloseHandle(snap)
+        except Exception:
+            return None
+        return None
+
     try:
-        content = stat_path.read_text(encoding="utf-8", errors="ignore")
-        rparen = content.rfind(")")
-        if rparen == -1:
-            return None
-        fields = content[rparen + 2 :].split()
-        if len(fields) < 2:
-            return None
-        return int(fields[1])
+        res = subprocess.run(
+            ["ps", "-o", "ppid=", "-p", str(pid)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        raw = res.stdout.strip()
+        return int(raw) if raw.isdigit() else None
     except Exception:
         return None
 
@@ -1259,6 +1395,21 @@ def is_pid_alive(pid: int) -> bool:
     """Return True if process <pid> exists."""
     if pid <= 0:
         return False
+    if os.name == "nt":
+        try:
+            k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = k32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return code.value == 259  # STILL_ACTIVE
+                return False
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return False
     try:
         os.kill(pid, 0)
         return True
@@ -1343,11 +1494,46 @@ def request_codex_restart(
 
 def launch_popup_switcher(codex_pid: int, thread_id: str) -> bool:
     """Open an interactive terminal window running codex-switch for !cs inside Codex TUI."""
-    if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
-        return False
-
     self_cmd = shutil.which("codex-switch") or os.path.realpath(__file__)
     inner = [self_cmd, "pick", "--codex-pid", str(codex_pid), "--thread-id", thread_id]
+
+    if sys.platform == "darwin":
+        if not shutil.which("osascript"):
+            return False
+        quoted = " ".join(f'"{arg}"' for arg in inner)
+        script = f'tell application "Terminal" to do script "{quoted}"'
+        try:
+            subprocess.Popen(
+                ["osascript", "-e", script],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return True
+        except Exception:
+            return False
+
+    if os.name == "nt":
+        py_exe = sys.executable or "python"
+        win_inner = [py_exe, os.path.realpath(__file__), "pick", "--codex-pid", str(codex_pid), "--thread-id", thread_id]
+        if shutil.which("wt"):
+            term_cmd = ["wt", "new-tab", "--title", "Codex Account Switcher", *win_inner]
+        else:
+            term_cmd = ["cmd", "/c", "start", "Codex Account Switcher", *win_inner]
+        try:
+            subprocess.Popen(
+                term_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        except Exception:
+            return False
+
+    if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+        return False
 
     term_cmd: list[str] | None = None
     if shutil.which("xdg-terminal-exec"):
@@ -1469,7 +1655,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def restore_terminal_state(fd: int, saved_termios: list[Any] | None) -> None:
     """Restore terminal attributes and exit alt-screen after a child TUI terminates."""
-    if saved_termios is not None:
+    if termios is not None and saved_termios is not None:
         try:
             termios.tcsetattr(fd, termios.TCSADRAIN, saved_termios)
         except Exception:
@@ -1548,7 +1734,7 @@ def run_as_codex_wrapper(argv: list[str]) -> int:
 
     try:
         stdin_fd = sys.stdin.fileno()
-        saved_termios = termios.tcgetattr(stdin_fd)
+        saved_termios = termios.tcgetattr(stdin_fd) if termios is not None else None
     except Exception:
         stdin_fd = -1
         saved_termios = None
@@ -1662,8 +1848,9 @@ def print_active_banner(info: AccountInfo, status: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint."""
     try:
-        if argv is None and Path(sys.argv[0]).name == "codex":
-            return run_as_codex_wrapper(sys.argv[1:])
+        as_codex = os.environ.pop("CODEX_SWITCH_AS_CODEX", None) == "1"
+        if as_codex or (argv is None and Path(sys.argv[0]).stem.lower() == "codex"):
+            return run_as_codex_wrapper(sys.argv[1:] if argv is None else argv)
 
         raw_argv = sys.argv[1:] if argv is None else argv
         parser = build_parser()

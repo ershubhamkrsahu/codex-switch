@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "codex-switch"
+version = "1.2.0"
+description = "Instant multi-account switcher & live quota monitor for OpenAI Codex CLI"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+codex-switch = "codex_switch:main"
+cs = "codex_switch:main"
+
+[tool.setuptools]
+py-modules = ["codex_switch"]

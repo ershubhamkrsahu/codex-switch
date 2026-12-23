@@ -387,6 +387,47 @@ class TestCodexSwitch(unittest.TestCase):
             self.assertIn("5h: 91%", cs.format_quota_compact(usage))
             self.assertIn("7d: 50%", cs.format_quota_compact(usage))
 
+    def test_cross_platform_fallbacks(self) -> None:
+        # Symlink OSError fallback copies file cleanly (Windows non-admin behavior)
+        auth = make_auth("a@example.com", "plus", "acc-a", "owner-a")
+        cs.atomic_write_secret(self.home / "auth.json", auth)
+        (self.home / "config.toml").write_text("model = 'gpt-6'\n", encoding="utf-8")
+        cs.save_account("alpha", codex_home=self.home)
+        with patch("os.symlink", side_effect=OSError("privilege not held")):
+            profile_dir = cs.prepare_isolated_profile("alpha", codex_home=self.home)
+            self.assertTrue((profile_dir / "config.toml").exists())
+            self.assertFalse((profile_dir / "config.toml").is_symlink())
+
+        # macOS launch_popup_switcher uses osascript Terminal.app
+        with (
+            patch.object(cs.sys, "platform", "darwin"),
+            patch("shutil.which", side_effect=lambda x: "/usr/bin/osascript" if x == "osascript" else "/usr/local/bin/codex-switch"),
+            patch("subprocess.Popen") as mock_popen,
+        ):
+            self.assertTrue(cs.launch_popup_switcher(123, "tid-mac"))
+            self.assertEqual(mock_popen.call_args[0][0][0], "osascript")
+
+        # Windows launch_popup_switcher uses wt or cmd start
+        with (
+            patch.object(cs.sys, "platform", "win32"),
+            patch.object(cs.os, "name", "nt"),
+            patch("shutil.which", side_effect=lambda x: "wt.exe" if x == "wt" else None),
+            patch("subprocess.Popen") as mock_popen,
+        ):
+            self.assertTrue(cs.launch_popup_switcher(123, "tid-win"))
+            self.assertEqual(mock_popen.call_args[0][0][0], "wt")
+
+        # Windows run_codex_cli uses subprocess.run rather than os.execvpe
+        with (
+            patch.object(cs.os, "name", "nt"),
+            patch("codex_switch.get_codex_home", return_value=self.home),
+            patch("codex_switch.find_codex_binary", return_value="C:\\codex\\codex.exe"),
+            patch("subprocess.run") as mock_run,
+        ):
+            mock_run.return_value.returncode = 0
+            self.assertEqual(cs.run_codex_cli(["--version"]), 0)
+            mock_run.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

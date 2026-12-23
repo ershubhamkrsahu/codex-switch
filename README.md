@@ -12,32 +12,24 @@ Save your logged-in Google/ChatGPT OAuth sessions once (`~/.codex/accounts/*.jso
 
 This symlinks `codex-switch` (and short alias `cs`) into `~/.local/bin/`.
 
-## Quick Start
+## Quick Start (Super Easy)
 
-1. Save your currently logged-in Codex account:
-   ```bash
-   codex-switch save work
-   ```
+Just run:
 
-2. Add another Google/ChatGPT account (runs `codex logout && codex login` once, then saves it):
-   ```bash
-   codex-switch add personal
-   ```
+```bash
+cs
+```
 
-3. Open the interactive switcher window:
-   ```bash
-   codex-switch
-   # or short alias:
-   cs
-   ```
-   Pick an account and press `Enter` to switch `~/.codex/auth.json` atomically.
+The interactive `fzf` window lets you:
+- **Pick any saved account** (`Enter` to switch instantly)
+- **`+ Save current login (<email>)`** (auto-suggests a profile name)
+- **`+ Add new account (browser login)`** (auto-saves current login if unsaved, opens browser OAuth via `codex login`, and saves + activates the new account)
 
-4. Switch and immediately launch Codex:
-   ```bash
-   codex-switch pick --run
-   # or resume last session after switching:
-   codex-switch pick --resume
-   ```
+Or launch Codex right after picking/adding:
+```bash
+cs -r        # switch/add and launch codex
+cs --resume  # switch/add and run `codex resume --last`
+```
 
 ## Commands
 

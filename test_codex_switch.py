@@ -112,5 +112,13 @@ class TestCodexSwitch(unittest.TestCase):
         )
 
 
+    def test_derive_profile_name_and_collisions(self) -> None:
+        self.assertEqual(cs.derive_profile_name("user+work@gmail.com", codex_home=self.home), "user-work")
+        auth1 = make_auth("user+work@gmail.com", "plus", "acc-1", "owner-1")
+        cs.atomic_write_secret(self.home / "auth.json", auth1)
+        cs.save_account("user-work", codex_home=self.home)
+        self.assertEqual(cs.derive_profile_name("user+work@gmail.com", codex_home=self.home), "user-work-2")
+
+
 if __name__ == "__main__":
     unittest.main()

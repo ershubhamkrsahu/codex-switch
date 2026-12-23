@@ -21,6 +21,8 @@ from typing import Any
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 RESERVED_NAMES = {".", "..", "current", "active", "default"}
+ACTION_ADD = "__ACTION_ADD__"
+ACTION_SAVE_CURRENT = "__ACTION_SAVE_CURRENT__"
 
 
 @dataclass(frozen=True)
@@ -65,6 +67,23 @@ def validate_name(name: str) -> str:
             f"Invalid account name '{name}'. Use 1-64 chars: letters, digits, '.', '_', '-'."
         )
     return name
+
+
+def derive_profile_name(email: str, codex_home: Path | None = None) -> str:
+    """Derive a clean, unique profile name from an email address."""
+    local = email.split("@", 1)[0] if "@" in email else email
+    base = re.sub(r"[^A-Za-z0-9._-]+", "-", local).strip(".-_") or "account"
+    base = base[:48]
+    if base in RESERVED_NAMES:
+        base = f"{base}-1"
+
+    accounts_dir = get_accounts_dir(codex_home)
+    candidate = base
+    idx = 2
+    while (accounts_dir / f"{candidate}.json").exists():
+        candidate = f"{base}-{idx}"
+        idx += 1
+    return validate_name(candidate)
 
 
 def decode_jwt_payload(token: str) -> dict[str, Any]:
@@ -279,8 +298,12 @@ def format_row(acc: AccountInfo, is_active: bool) -> str:
     return f"{marker} {acc.name:<18} {acc.email:<32} {acc.plan:<10}{badge}"
 
 
-def pick_with_fzf(accounts: list[AccountInfo], active_name: str | None) -> str | None:
-    """Show interactive fzf window and return chosen account name or None."""
+def pick_with_fzf(
+    accounts: list[AccountInfo],
+    active: AccountInfo | None,
+    active_name: str | None,
+) -> str | None:
+    """Show interactive fzf window and return chosen account name or action token."""
     lines = []
     for acc in accounts:
         is_active = acc.name == active_name
@@ -294,9 +317,27 @@ def pick_with_fzf(accounts: list[AccountInfo], active_name: str | None) -> str |
             f"Refreshed: {format_last_refresh(acc.last_refresh)}\n"
             f"Status:    {'ACTIVE' if is_active else 'saved'}"
         )
-        # Tab-separated: name \t display \t escaped preview
         escaped_preview = preview.replace("\n", "\\n")
         lines.append(f"{acc.name}\t{display}\t{escaped_preview}")
+
+    if active is not None and active_name is None:
+        save_label = f"+ Save current login ({active.email})"
+        save_preview = (
+            f"Action:    Save current active login\n"
+            f"Email:     {active.email}\n"
+            f"Plan:      {active.plan}\n"
+            f"Auth mode: {active.auth_mode}"
+        ).replace("\n", "\\n")
+        lines.append(f"{ACTION_SAVE_CURRENT}\t{save_label}\t{save_preview}")
+
+    add_label = "+ Add new account (browser login)"
+    add_preview = (
+        "Action:    Browser OAuth login\n"
+        "Flow:      1. Saves current login if unsaved\n"
+        "           2. Runs `codex logout && codex login`\n"
+        "           3. Saves & activates new account"
+    ).replace("\n", "\\n")
+    lines.append(f"{ACTION_ADD}\t{add_label}\t{add_preview}")
 
     cmd = [
         "fzf",
@@ -307,7 +348,7 @@ def pick_with_fzf(accounts: list[AccountInfo], active_name: str | None) -> str |
         "--layout=reverse",
         "--border=rounded",
         "--prompt=Codex Account > ",
-        "--header=Select account to activate (Enter=switch, Esc=cancel)",
+        "--header=Select account or action (Enter=confirm, Esc=cancel)",
         "--preview=printf '%b' {3}",
         "--preview-window=right:42%:wrap",
     ]
@@ -322,11 +363,22 @@ def pick_with_fzf(accounts: list[AccountInfo], active_name: str | None) -> str |
     return proc.stdout.strip().split("\t", 1)[0]
 
 
-def pick_with_prompt(accounts: list[AccountInfo], active_name: str | None) -> str | None:
+def pick_with_prompt(
+    accounts: list[AccountInfo],
+    active: AccountInfo | None,
+    active_name: str | None,
+) -> str | None:
     """Fallback numbered selector when fzf is unavailable."""
-    print("Saved Codex accounts:")
-    for idx, acc in enumerate(accounts, start=1):
-        print(f"  {idx}) {format_row(acc, acc.name == active_name)}")
+    options: list[tuple[str, str]] = []
+    for acc in accounts:
+        options.append((acc.name, format_row(acc, acc.name == active_name)))
+    if active is not None and active_name is None:
+        options.append((ACTION_SAVE_CURRENT, f"  + Save current login ({active.email})"))
+    options.append((ACTION_ADD, "  + Add new account (browser login)"))
+
+    print("Codex accounts:")
+    for idx, (_, label) in enumerate(options, start=1):
+        print(f"  {idx}) {label}")
     try:
         raw = input("Select number (or Enter to cancel): ").strip()
     except (EOFError, KeyboardInterrupt):
@@ -336,8 +388,8 @@ def pick_with_prompt(accounts: list[AccountInfo], active_name: str | None) -> st
         return None
     if raw.isdigit():
         idx = int(raw)
-        if 1 <= idx <= len(accounts):
-            return accounts[idx - 1].name
+        if 1 <= idx <= len(options):
+            return options[idx - 1][0]
     for acc in accounts:
         if acc.name == raw:
             return acc.name
@@ -345,27 +397,43 @@ def pick_with_prompt(accounts: list[AccountInfo], active_name: str | None) -> st
     return None
 
 
-def interactive_pick(codex_home: Path | None = None) -> AccountInfo | None:
-    """Open interactive picker window and switch to the chosen account."""
-    accounts = list_saved_accounts(codex_home)
-    if not accounts:
-        print(
-            "No saved accounts yet. Save your current one with:\n"
-            "  codex-switch save <name>",
-            file=sys.stderr,
-        )
-        return None
+def prompt_profile_name(default_name: str) -> str:
+    """Prompt user for a profile name with an auto-generated default."""
+    try:
+        raw = input(f"Profile name [{default_name}]: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return default_name
+    return validate_name(raw) if raw else default_name
 
+
+def interactive_pick(codex_home: Path | None = None) -> AccountInfo | None:
+    """Open interactive picker window and switch/add/save the chosen account."""
+    accounts = list_saved_accounts(codex_home)
     active = get_active_info(codex_home)
     active_name = find_active_saved_name(accounts, active)
 
     if shutil.which("fzf") and sys.stdin.isatty() and sys.stdout.isatty():
-        chosen = pick_with_fzf(accounts, active_name)
+        chosen = pick_with_fzf(accounts, active, active_name)
     else:
-        chosen = pick_with_prompt(accounts, active_name)
+        chosen = pick_with_prompt(accounts, active, active_name)
 
     if not chosen:
         return None
+
+    if chosen == ACTION_SAVE_CURRENT:
+        if active is None:
+            raise FileNotFoundError("No active auth.json found.")
+        name = prompt_profile_name(derive_profile_name(active.email, codex_home=codex_home))
+        info = save_account(name, codex_home=codex_home)
+        print(f"Saved current login as '{info.name}' ({info.email}, {info.plan}).")
+        return info
+
+    if chosen == ACTION_ADD:
+        if cmd_add(None, codex_home=codex_home) != 0:
+            return None
+        return get_active_info(codex_home)
+
     return switch_account(chosen, codex_home=codex_home)
 
 
@@ -442,23 +510,22 @@ def cmd_current(codex_home: Path | None = None) -> int:
     return 0
 
 
-def cmd_add(name: str, force: bool = False, codex_home: Path | None = None) -> int:
-    """Log out, trigger interactive `codex login`, and save under <name>."""
-    validate_name(name)
+def cmd_add(name: str | None = None, force: bool = False, codex_home: Path | None = None) -> int:
+    """Log out, trigger browser `codex login`, and save under <name> (auto-named if omitted)."""
     home = codex_home or get_codex_home()
-    dest = get_accounts_dir(home) / f"{name}.json"
-    if dest.exists() and not force:
-        print(f"Account '{name}' already exists. Pass --force to overwrite.", file=sys.stderr)
-        return 1
+    if name is not None:
+        validate_name(name)
+        dest = get_accounts_dir(home) / f"{name}.json"
+        if dest.exists() and not force:
+            print(f"Account '{name}' already exists. Pass --force to overwrite.", file=sys.stderr)
+            return 1
 
     active = get_active_info(home)
     accounts = list_saved_accounts(home)
     if active is not None and find_active_saved_name(accounts, active) is None:
-        print(
-            f"Warning: Current active account ({active.email}) is unsaved.\n"
-            "Save it first with `codex-switch save <other-name>` if you want to keep it.",
-            file=sys.stderr,
-        )
+        backup_name = derive_profile_name(active.email, codex_home=home)
+        save_account(backup_name, codex_home=home)
+        print(f"Auto-saved current active login ({active.email}) as '{backup_name}'.")
 
     codex_bin = shutil.which("codex")
     if not codex_bin:
@@ -471,7 +538,13 @@ def cmd_add(name: str, force: bool = False, codex_home: Path | None = None) -> i
         print("`codex login` failed or was cancelled.", file=sys.stderr)
         return login_res.returncode
 
-    info = save_account(name, force=force, codex_home=home)
+    new_active = get_active_info(home)
+    if new_active is None:
+        print("Error: `codex login` finished but no auth.json was created.", file=sys.stderr)
+        return 1
+
+    final_name = name or prompt_profile_name(derive_profile_name(new_active.email, codex_home=home))
+    info = save_account(final_name, force=force, codex_home=home)
     print(f"Saved '{info.name}' ({info.email}, {info.plan}) and set active.")
     return 0
 
@@ -493,7 +566,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_save.add_argument("-f", "--force", action="store_true", help="Overwrite if exists")
 
     p_add = sub.add_parser("add", aliases=["a"], help="Run `codex login` for a new account and save it")
-    p_add.add_argument("name", help="Profile label for the new account")
+    p_add.add_argument("name", nargs="?", default=None, help="Optional profile label (auto-derived from email if omitted)")
     p_add.add_argument("-f", "--force", action="store_true", help="Overwrite if exists")
 
     p_use = sub.add_parser("use", aliases=["switch", "u"], help="Switch directly to <name>")

@@ -264,16 +264,19 @@ def sync_active_to_saved(codex_home: Path | None = None) -> str | None:
     auth_path = home / "auth.json"
     if not auth_path.exists():
         return None
-    active = get_active_info(home)
-    if active is None:
+    try:
+        active = get_active_info(home)
+        if active is None:
+            return None
+        accounts = list_saved_accounts(home)
+        matched = find_active_saved_name(accounts, active)
+        if matched is None:
+            return None
+        data = read_json_file(auth_path)
+        atomic_write_secret(get_accounts_dir(home) / f"{matched}.json", data)
+        return matched
+    except Exception:
         return None
-    accounts = list_saved_accounts(home)
-    matched = find_active_saved_name(accounts, active)
-    if matched is None:
-        return None
-    data = read_json_file(auth_path)
-    atomic_write_secret(get_accounts_dir(home) / f"{matched}.json", data)
-    return matched
 
 
 def switch_account(name: str, codex_home: Path | None = None) -> AccountInfo:
@@ -289,6 +292,14 @@ def switch_account(name: str, codex_home: Path | None = None) -> AccountInfo:
     auth_path = home / "auth.json"
     lock_path = home / "auth.json.lock"
     atomic_write_secret(auth_path, data, lock_path=lock_path)
+
+    # Keep isolated profile in sync if it already exists.
+    profile_dir = get_profiles_dir(home) / name
+    if profile_dir.exists():
+        atomic_write_secret(
+            profile_dir / "auth.json", data, lock_path=profile_dir / "auth.json.lock"
+        )
+
     return parse_auth_info(name, src, data)
 
 
@@ -496,7 +507,14 @@ def interactive_pick(codex_home: Path | None = None) -> AccountInfo | None:
     if chosen == ACTION_ADD:
         if cmd_add(None, codex_home=codex_home) != 0:
             return None
-        return get_active_info(codex_home)
+        refreshed = list_saved_accounts(codex_home)
+        new_active = get_active_info(codex_home)
+        matched_name = find_active_saved_name(refreshed, new_active)
+        if matched_name:
+            for acc in refreshed:
+                if acc.name == matched_name:
+                    return acc
+        return new_active
 
     return switch_account(chosen, codex_home=codex_home)
 
@@ -664,27 +682,54 @@ def cmd_check(codex_home: Path | None = None) -> int:
     return 0
 
 
-def maybe_reauth_before_launch(info: AccountInfo, codex_home: Path | None = None) -> bool:
-    """If selected account token is revoked/expired, offer immediate browser reauth."""
+def warn_if_env_overrides_auth() -> None:
+    """Warn if API key env vars are set, which cause Codex to ignore auth.json."""
+    for var in ("OPENAI_API_KEY", "CODEX_API_KEY"):
+        if os.environ.get(var):
+            print(
+                f"Warning: {var} is set in your shell and may override auth.json.",
+                file=sys.stderr,
+            )
+
+
+def ensure_account_ready_after_switch(
+    info: AccountInfo,
+    verify: bool = True,
+    codex_home: Path | None = None,
+) -> tuple[AccountInfo, str]:
+    """Verify switched account keys immediately and auto-reauth if revoked/expired.
+
+    Returns (updated_info, status).
+    """
+    warn_if_env_overrides_auth()
+    if not verify:
+        return (info, "unchecked")
+
     data = read_json_file(info.path)
-    status, _ = check_account_health(data)
-    if status not in ("revoked", "expired"):
-        return True
-    print(
-        f"Warning: Account '{info.name}' ({info.email}) token is {status}.",
-        file=sys.stderr,
-    )
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        print(f"Run `codex-switch reauth {info.name}` to sign in again.", file=sys.stderr)
-        return False
-    try:
-        ans = input(f"Re-authenticate '{info.name}' in browser now? [Y/n]: ").strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        print()
-        return False
-    if ans in ("", "y", "yes"):
-        return cmd_add(info.name, force=True, codex_home=codex_home) == 0
-    return False
+    status, detail = check_account_health(data)
+    if status in ("revoked", "expired"):
+        print(
+            f"Account '{info.name}' ({info.email}) token is {status} ({detail}).",
+            file=sys.stderr,
+        )
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            print(f"Run `codex-switch reauth {info.name}` to sign in again.", file=sys.stderr)
+            return (info, status)
+        try:
+            ans = input(f"Sign in to '{info.name}' in browser now? [Y/n]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return (info, status)
+        if ans in ("", "y", "yes"):
+            if cmd_add(info.name, force=True, codex_home=codex_home) == 0:
+                home = codex_home or get_codex_home()
+                refreshed_path = get_accounts_dir(home) / f"{info.name}.json"
+                refreshed_data = read_json_file(refreshed_path)
+                new_status, _ = check_account_health(refreshed_data)
+                return (parse_auth_info(info.name, refreshed_path, refreshed_data), new_status)
+        return (info, status)
+
+    return (info, status)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -698,6 +743,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pick = sub.add_parser("pick", aliases=["p"], help="Open interactive account picker")
     p_pick.add_argument("-r", "--run", action="store_true", help="Launch codex after switching")
     p_pick.add_argument("--resume", action="store_true", help="Launch `codex resume --last` after switching")
+    p_pick.add_argument("--no-check", action="store_true", help="Skip live token check after switching")
 
     p_save = sub.add_parser("save", aliases=["s"], help="Save current active login as <name>")
     p_save.add_argument("name", help="Profile label (e.g. work, personal, google1)")
@@ -716,6 +762,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_use.add_argument("name", help="Saved profile name")
     p_use.add_argument("-r", "--run", action="store_true", help="Launch codex after switching")
     p_use.add_argument("--resume", action="store_true", help="Launch `codex resume --last` after switching")
+    p_use.add_argument("--no-check", action="store_true", help="Skip live token check after switching")
 
     sub.add_parser("list", aliases=["ls"], help="List saved accounts")
     sub.add_parser("current", aliases=["whoami"], help="Show active account info")
@@ -746,14 +793,14 @@ def main(argv: list[str] | None = None) -> int:
             info = interactive_pick()
             if info is None:
                 return 0
-            print(f"Switched to '{info.name}' ({info.email}, {info.plan}).")
+            verify = not getattr(args, "no_check", False)
+            info, status = ensure_account_ready_after_switch(info, verify=verify)
+            print(f"Active: '{info.name}' ({info.email}, {info.plan}) [{status.upper()}].")
+            if status in ("revoked", "expired"):
+                return 1
             if getattr(args, "resume", False):
-                if not maybe_reauth_before_launch(info):
-                    return 1
                 return run_codex_cli(["resume", "--last"])
             if getattr(args, "run", False):
-                if not maybe_reauth_before_launch(info):
-                    return 1
                 return run_codex_cli([])
             return 0
 
@@ -773,14 +820,13 @@ def main(argv: list[str] | None = None) -> int:
 
         if cmd in ("use", "switch", "u"):
             info = switch_account(args.name)
-            print(f"Switched to '{info.name}' ({info.email}, {info.plan}).")
+            info, status = ensure_account_ready_after_switch(info, verify=not args.no_check)
+            print(f"Active: '{info.name}' ({info.email}, {info.plan}) [{status.upper()}].")
+            if status in ("revoked", "expired"):
+                return 1
             if args.resume:
-                if not maybe_reauth_before_launch(info):
-                    return 1
                 return run_codex_cli(["resume", "--last"])
             if args.run:
-                if not maybe_reauth_before_launch(info):
-                    return 1
                 return run_codex_cli([])
             return 0
 
@@ -796,7 +842,15 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if cmd in ("exec", "x"):
-            profile_dir = prepare_isolated_profile(args.name)
+            home = get_codex_home()
+            saved_path = get_accounts_dir(home) / f"{args.name}.json"
+            if not saved_path.exists():
+                raise FileNotFoundError(f"Saved account '{args.name}' not found.")
+            info = parse_auth_info(args.name, saved_path, read_json_file(saved_path))
+            info, status = ensure_account_ready_after_switch(info, verify=True, codex_home=home)
+            if status in ("revoked", "expired"):
+                return 1
+            profile_dir = prepare_isolated_profile(args.name, codex_home=home)
             extra = list(args.codex_args)
             if extra and extra[0] == "--":
                 extra = extra[1:]

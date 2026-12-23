@@ -166,6 +166,38 @@ class TestCodexSwitch(unittest.TestCase):
         with patch("urllib.request.urlopen", side_effect=err):
             self.assertEqual(cs.check_account_health(auth), ("revoked", "token_revoked"))
 
+    def test_switch_syncs_isolated_profile_and_handles_corrupt_active(self) -> None:
+        auth1 = make_auth("work@example.com", "plus", "acc-1", "owner-1")
+        cs.atomic_write_secret(self.home / "auth.json", auth1)
+        cs.save_account("work", codex_home=self.home)
+        profile_dir = cs.prepare_isolated_profile("work", codex_home=self.home)
+
+        # Rotate token in saved account and corrupt active auth.json
+        auth1_new = make_auth("work@example.com", "plus", "acc-1", "owner-1")
+        auth1_new["tokens"]["refresh_token"] = "ref-updated"
+        cs.atomic_write_secret(self.home / "accounts" / "work.json", auth1_new)
+        (self.home / "auth.json").write_text("{corrupt", encoding="utf-8")
+
+        info = cs.switch_account("work", codex_home=self.home)
+        self.assertEqual(info.name, "work")
+        synced_profile = cs.read_json_file(profile_dir / "auth.json")
+        self.assertEqual(synced_profile["tokens"]["refresh_token"], "ref-updated")
+
+    def test_ensure_account_ready_after_switch_non_tty_revoked(self) -> None:
+        auth = make_auth("work@example.com", "plus", "acc-1", "owner-1")
+        cs.atomic_write_secret(self.home / "auth.json", auth)
+        info = cs.save_account("work", codex_home=self.home)
+        err = urllib.error.HTTPError(
+            url="https://chatgpt.com",
+            code=401,
+            msg="Unauthorized",
+            hdrs=None,
+            fp=io.BytesIO(b'{"error":{"code":"token_revoked"}}'),
+        )
+        with patch("urllib.request.urlopen", side_effect=err), patch("sys.stdin.isatty", return_value=False):
+            _, status = cs.ensure_account_ready_after_switch(info, verify=True, codex_home=self.home)
+            self.assertEqual(status, "revoked")
+
 
 if __name__ == "__main__":
     unittest.main()

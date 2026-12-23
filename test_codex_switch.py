@@ -1,10 +1,13 @@
 import base64
+import io
 import json
 import os
 import stat
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest.mock import patch
 
 import codex_switch as cs
 
@@ -137,6 +140,31 @@ class TestCodexSwitch(unittest.TestCase):
         cs.switch_account("work", codex_home=self.home)
         saved_personal = cs.read_json_file(self.home / "accounts" / "personal.json")
         self.assertEqual(saved_personal["tokens"]["refresh_token"], "ref-rotated-new")
+
+    def test_check_account_health(self) -> None:
+        auth = make_auth("work@example.com", "plus", "acc-1", "owner-1")
+
+        class FakeResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with patch("urllib.request.urlopen", return_value=FakeResp()):
+            self.assertEqual(cs.check_account_health(auth), ("valid", "OK"))
+
+        err = urllib.error.HTTPError(
+            url="https://chatgpt.com",
+            code=401,
+            msg="Unauthorized",
+            hdrs=None,
+            fp=io.BytesIO(b'{"error":{"code":"token_revoked"}}'),
+        )
+        with patch("urllib.request.urlopen", side_effect=err):
+            self.assertEqual(cs.check_account_health(auth), ("revoked", "token_revoked"))
 
 
 if __name__ == "__main__":

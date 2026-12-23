@@ -38,6 +38,8 @@ cs --resume  # switch/add and run `codex resume --last`
 | `codex-switch` / `pick` | `p` | Interactive `fzf` account picker (with numbered fallback) |
 | `codex-switch save <name>` | `s` | Save current `~/.codex/auth.json` as `<name>` |
 | `codex-switch add <name>` | `a` | Log in to a new account and save as `<name>` |
+| `codex-switch reauth <name>` | `refresh` | Re-authenticate a revoked/expired saved account in browser |
+| `codex-switch check` | `doctor` | Check live token health (`VALID` / `REVOKED`) for all saved accounts |
 | `codex-switch use <name>` | `switch`, `u` | Switch directly to `<name>` without picker |
 | `codex-switch list` | `ls` | List saved accounts and show active one |
 | `codex-switch current` | `whoami` | Show metadata for active account |

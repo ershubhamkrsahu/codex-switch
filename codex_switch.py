@@ -14,6 +14,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -288,6 +290,49 @@ def switch_account(name: str, codex_home: Path | None = None) -> AccountInfo:
     lock_path = home / "auth.json.lock"
     atomic_write_secret(auth_path, data, lock_path=lock_path)
     return parse_auth_info(name, src, data)
+
+
+def check_account_health(auth_data: dict[str, Any], timeout: float = 5.0) -> tuple[str, str]:
+    """Check whether an account's access token is accepted by Codex backend.
+
+    Returns (status, detail) where status is one of:
+    'valid', 'revoked', 'expired', 'api_key', 'unknown'.
+    """
+    auth_mode = str(auth_data.get("auth_mode") or "")
+    if auth_mode == "api_key" or (auth_data.get("OPENAI_API_KEY") and not auth_data.get("tokens")):
+        return ("api_key", "API key configured")
+
+    tokens = auth_data.get("tokens") if isinstance(auth_data.get("tokens"), dict) else {}
+    access_token = str(tokens.get("access_token") or "")
+    account_id = str(tokens.get("account_id") or "")
+    if not access_token:
+        return ("revoked", "missing access_token")
+
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "User-Agent": "codex-cli/0.179.0",
+    }
+    if account_id:
+        headers["ChatGPT-Account-Id"] = account_id
+
+    req = urllib.request.Request(
+        "https://chatgpt.com/backend-api/codex/models?client_version=0.179.0",
+        headers=headers,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if 200 <= resp.status < 300:
+                return ("valid", "OK")
+            return ("unknown", f"HTTP {resp.status}")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", "ignore")
+        if exc.code == 401:
+            if "token_revoked" in body:
+                return ("revoked", "token_revoked")
+            return ("expired", "HTTP 401 unauthorized")
+        return ("unknown", f"HTTP {exc.code}")
+    except Exception as exc:
+        return ("unknown", str(exc))
 
 
 def remove_account(name: str, codex_home: Path | None = None) -> None:
@@ -589,6 +634,59 @@ def cmd_add(name: str | None = None, force: bool = False, codex_home: Path | Non
     return 0
 
 
+def cmd_check(codex_home: Path | None = None) -> int:
+    """Check live token health for all saved accounts."""
+    home = codex_home or get_codex_home()
+    accounts = list_saved_accounts(home)
+    if not accounts:
+        print("No saved accounts. Run `codex-switch add <name>` to add one.")
+        return 0
+
+    active = get_active_info(home)
+    active_name = find_active_saved_name(accounts, active)
+    any_bad = False
+
+    print(f"  {'NAME':<18} {'EMAIL':<30} {'STATUS':<12} {'DETAIL'}")
+    print(f"  {'-' * 18} {'-' * 30} {'-' * 12} {'-' * 20}")
+    for acc in accounts:
+        data = read_json_file(acc.path)
+        status, detail = check_account_health(data)
+        marker = "*" if acc.name == active_name else " "
+        tag = status.upper()
+        if status in ("revoked", "expired"):
+            any_bad = True
+        print(f"{marker} {acc.name:<18} {acc.email:<30} {tag:<12} {detail}")
+
+    if any_bad:
+        print("\nRe-authenticate any REVOKED/EXPIRED account without affecting others:")
+        print("  codex-switch reauth <name>")
+        return 1
+    return 0
+
+
+def maybe_reauth_before_launch(info: AccountInfo, codex_home: Path | None = None) -> bool:
+    """If selected account token is revoked/expired, offer immediate browser reauth."""
+    data = read_json_file(info.path)
+    status, _ = check_account_health(data)
+    if status not in ("revoked", "expired"):
+        return True
+    print(
+        f"Warning: Account '{info.name}' ({info.email}) token is {status}.",
+        file=sys.stderr,
+    )
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print(f"Run `codex-switch reauth {info.name}` to sign in again.", file=sys.stderr)
+        return False
+    try:
+        ans = input(f"Re-authenticate '{info.name}' in browser now? [Y/n]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    if ans in ("", "y", "yes"):
+        return cmd_add(info.name, force=True, codex_home=codex_home) == 0
+    return False
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -608,6 +706,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_add = sub.add_parser("add", aliases=["a"], help="Run `codex login` for a new account and save it")
     p_add.add_argument("name", nargs="?", default=None, help="Optional profile label (auto-derived from email if omitted)")
     p_add.add_argument("-f", "--force", action="store_true", help="Overwrite if exists")
+
+    p_reauth = sub.add_parser("reauth", aliases=["refresh"], help="Re-authenticate a saved account in browser")
+    p_reauth.add_argument("name", help="Saved profile name to re-authenticate")
+
+    sub.add_parser("check", aliases=["doctor"], help="Check live token health for all saved accounts")
 
     p_use = sub.add_parser("use", aliases=["switch", "u"], help="Switch directly to <name>")
     p_use.add_argument("name", help="Saved profile name")
@@ -645,8 +748,12 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             print(f"Switched to '{info.name}' ({info.email}, {info.plan}).")
             if getattr(args, "resume", False):
+                if not maybe_reauth_before_launch(info):
+                    return 1
                 return run_codex_cli(["resume", "--last"])
             if getattr(args, "run", False):
+                if not maybe_reauth_before_launch(info):
+                    return 1
                 return run_codex_cli([])
             return 0
 
@@ -658,12 +765,22 @@ def main(argv: list[str] | None = None) -> int:
         if cmd in ("add", "a"):
             return cmd_add(args.name, force=args.force)
 
+        if cmd in ("reauth", "refresh"):
+            return cmd_add(args.name, force=True)
+
+        if cmd in ("check", "doctor"):
+            return cmd_check()
+
         if cmd in ("use", "switch", "u"):
             info = switch_account(args.name)
             print(f"Switched to '{info.name}' ({info.email}, {info.plan}).")
             if args.resume:
+                if not maybe_reauth_before_launch(info):
+                    return 1
                 return run_codex_cli(["resume", "--last"])
             if args.run:
+                if not maybe_reauth_before_launch(info):
+                    return 1
                 return run_codex_cli([])
             return 0
 
